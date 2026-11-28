@@ -70,9 +70,9 @@ poetry run ndpview-driver --controls .\small2.ndpi
 `--controls` opens Image Controls with `I`, clicks `Reset` (which restores the
 gamma to `1.0`), reports that default and Colour profile as `true`, `false`, or
 `null` when the toggle is disabled, presses `I` again to close the panel, then
-closes the viewer. It uses the local Windows OCR engine and visual toggle-state
-detection. Use
-`--exit-delay SECONDS` to wait before closing; the default delay is zero.
+closes the viewer. It detects the panel and toggle state from screenshot pixels,
+without requiring Windows OCR. Use `--exit-delay SECONDS` to wait before
+closing; the default delay is zero.
 
 Request both dumps in one launch:
 
@@ -110,6 +110,19 @@ other commands). Set `--exit-delay` to add a delay after the export completes.
 It reports a timeout if the export does not finish within 30 minutes or the
 viewer does not close within 30 seconds. Without `--exit`, the viewer remains
 open while the export runs.
+
+Set the Colour Profile state before exporting:
+
+```powershell
+poetry run ndpview-driver --colour_profile false --export export.jpg .\small.ndpi --exit
+```
+
+`--colour_profile` accepts `true` or `false` and requires `--export`. Before
+exporting, the driver opens Image Controls with `I`, reads the current state,
+and toggles it if needed. A greyed-out control is accepted for `false`, but is
+an error for `true`. The driver closes Image Controls before starting the
+export and does not click `Reset`, so the gamma value is left unchanged.
+Viewer exit behavior follows `--exit` and `--exit-delay`.
 
 If NDP.view2 is installed elsewhere, provide its path with `--ndpview`.
 

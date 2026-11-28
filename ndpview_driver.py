@@ -5,6 +5,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from statistics import median
@@ -24,6 +25,7 @@ EXPORT_COMPLETION_TIMEOUT = 1800.0
 EXPORT_STABLE_DURATION = 0.5
 EXPORT_POLL_INTERVAL = 0.1
 INFO_RENDER_DELAY = 0.5
+CONTROLS_READ_ATTEMPTS = 3
 INFO_FIELDS = (
     "Reference",
     "Filename",
@@ -49,8 +51,11 @@ INFO_FIELDS = (
 # Positions measured from the maximized viewer; Settings and Controls are custom-rendered.
 LANGUAGE_TAB_POSITION = (0.153, 0.521)
 ENGLISH_LANGUAGE_POSITION = (0.395, 0.306)
+EXPORT_FOCUS_POSITION = (0.2, 0.4)
 EXPORT_OK_POSITION = (0.465, 0.456)
 CONTROLS_RESET_POSITION = (0.405, 0.386)
+CONTROLS_PANEL_REGION = (0.36, 0.03, 0.53, 0.44)
+COLOUR_PROFILE_LABEL_POSITION = (0.417, 0.323)
 # NDP.view2's Reset button restores Gamma Correction to 1.0.
 CONTROLS_RESET_GAMMA = 1.0
 
@@ -81,6 +86,15 @@ def non_negative_seconds(value: str) -> float:
     if not math.isfinite(seconds) or seconds < 0:
         raise argparse.ArgumentTypeError("delay must be a non-negative number")
     return seconds
+
+
+def parse_boolean(value: str) -> bool:
+    normalized = value.strip().casefold()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise argparse.ArgumentTypeError("value must be true or false")
 
 
 def parse_setting(value: str) -> Tuple[str, str]:
@@ -362,28 +376,13 @@ def normalize_info_values(info: Dict[str, str], filename: str) -> Dict[str, str]
     return normalized
 
 
-def find_ocr_line(
-    lines: List[Tuple[float, float, float, List[str]]],
-    labels: Tuple[str, ...],
-) -> Tuple[float, float, float, List[str]]:
-    normalized_labels = tuple(normalize_info_label(label) for label in labels)
-    for line in lines:
-        line_text = normalize_info_label(" ".join(line[3]))
-        if any(label in line_text for label in normalized_labels):
-            return line
-    raise ValueError(
-        f"could not recognize {' or '.join(labels)} in Image Controls"
-    )
-
-
 def read_colour_profile_switch(
     image, label_left: float, label_y: float
 ) -> Optional[bool]:
+    left, right, top, bottom = colour_profile_switch_bounds(
+        image, label_left, label_y
+    )
     width, height = image.size
-    left = round(label_left - width * 0.03)
-    right = round(label_left - width * 0.004)
-    top = round(label_y - height * 0.01)
-    bottom = round(label_y + height * 0.01)
     middle = (left + right) // 2
     x_margin = max(1, round(width * 0.004))
     y_margin = max(1, round(height * 0.003))
@@ -410,56 +409,66 @@ def read_colour_profile_switch(
     return right_count > left_count
 
 
-def capture_image_controls_panel(window):
-    from PIL import Image
-
-    screenshot = window.capture_as_image().convert("RGB")
-    panel_left = round(screenshot.width * 0.3)
-    panel_top = 0
-    panel_right = round(screenshot.width * 0.57)
-    panel_bottom = round(screenshot.height * 0.46)
-    panel = screenshot.crop(
-        (panel_left, panel_top, panel_right, panel_bottom)
-    )
-    scale = 3
-    enlarged_panel = panel.resize(
-        (panel.width * scale, panel.height * scale),
-        Image.Resampling.LANCZOS,
-    )
+def colour_profile_switch_bounds(
+    image, label_left: float, label_y: float
+) -> Tuple[int, int, int, int]:
+    width, height = image.size
     return (
-        screenshot,
-        recognize_info_image(enlarged_panel),
-        panel_left,
-        panel_top,
-        scale,
+        round(label_left - width * 0.03),
+        round(label_left - width * 0.004),
+        round(label_y - height * 0.01),
+        round(label_y + height * 0.01),
     )
+
+
+def inspect_colour_profile_control(
+    window,
+) -> Tuple[Optional[bool], Tuple[float, float], float, float]:
+    screenshot = window.capture_as_image().convert("RGB")
+    if not controls_panel_visible_in_image(screenshot):
+        raise ValueError("Image Controls panel is not visible")
+    profile_left = screenshot.width * COLOUR_PROFILE_LABEL_POSITION[0]
+    profile_y = screenshot.height * COLOUR_PROFILE_LABEL_POSITION[1]
+    left, right, top, bottom = colour_profile_switch_bounds(
+        screenshot, profile_left, profile_y
+    )
+    position = (
+        (left + right) / (2 * screenshot.width),
+        (top + bottom) / (2 * screenshot.height),
+    )
+    state = read_colour_profile_switch(screenshot, profile_left, profile_y)
+    return state, position, profile_left, profile_y
+
+
+# Detect the custom-rendered panel by its dark background, independent of OCR.
+def controls_panel_visible_in_image(image) -> bool:
+    width, height = image.size
+    left = round(width * CONTROLS_PANEL_REGION[0])
+    top = round(height * CONTROLS_PANEL_REGION[1])
+    right = round(width * CONTROLS_PANEL_REGION[2])
+    bottom = round(height * CONTROLS_PANEL_REGION[3])
+    dark_pixels = 0
+    total_pixels = 0
+    for y in range(top, bottom, 4):
+        for x in range(left, right, 4):
+            total_pixels += 1
+            if max(image.getpixel((x, y))) < 110:
+                dark_pixels += 1
+    return dark_pixels > total_pixels * 0.5
 
 
 def image_controls_panel_visible(window) -> bool:
-    _, lines, _, _, _ = capture_image_controls_panel(window)
-    try:
-        find_ocr_line(lines, ("Colour Profile", "Color Profile"))
-    except ValueError:
-        return False
-    return True
+    screenshot = window.capture_as_image().convert("RGB")
+    return controls_panel_visible_in_image(screenshot)
 
 
 def extract_image_controls(
     window,
 ) -> Dict[str, Optional[Union[float, bool]]]:
-    screenshot, lines, panel_left, panel_top, scale = (
-        capture_image_controls_panel(window)
-    )
-    profile_line = find_ocr_line(
-        lines, ("Colour Profile", "Color Profile")
-    )
-    profile_left = panel_left + profile_line[1] / scale
-    profile_y = panel_top + profile_line[0] / scale
+    state, _, _, _ = inspect_colour_profile_control(window)
     return {
         "Default gamma": CONTROLS_RESET_GAMMA,
-        "Colour profile": read_colour_profile_switch(
-            screenshot, profile_left, profile_y
-        ),
+        "Colour profile": state,
     }
 
 
@@ -470,7 +479,7 @@ def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
         from winsdk.windows.storage import StorageFile
     except ImportError as error:
         raise OSError(
-            "Windows OCR is required for --info and --controls; "
+            "Windows OCR is required for --info; "
             "install project dependencies"
         ) from error
 
@@ -696,7 +705,10 @@ def wait_for_process_exit(
 
 
 def run_export(
-    command: List[str], output_path: Path, exit_delay: Optional[float]
+    command: List[str],
+    output_path: Path,
+    exit_delay: Optional[float],
+    colour_profile: Optional[bool] = None,
 ) -> int:
     if os.name != "nt":
         raise OSError("--export is only supported on Windows")
@@ -715,12 +727,28 @@ def run_export(
     window.set_focus()
     rectangle = window.rectangle()
     time.sleep(VIEWER_STARTUP_DELAY)
-    window.type_keys("^e")
+    if colour_profile is not None:
+        prepare_colour_profile(
+            window, mouse, rectangle, colour_profile
+        )
+    window.set_focus()
+    click_window_position(mouse, rectangle, EXPORT_FOCUS_POSITION)
+    window.type_keys("^e", vk_packet=False)
+    print(
+        "Ctrl+E sent; confirming export options...",
+        file=sys.stderr,
+        flush=True,
+    )
 
     time.sleep(EXPORT_DIALOG_DELAY)
     click_window_position(mouse, rectangle, EXPORT_OK_POSITION)
 
     save_desktop = Desktop(backend="uia")
+    print(
+        "Waiting for the Windows Save dialog...",
+        file=sys.stderr,
+        flush=True,
+    )
     save_dialog, file_name = wait_for_export_save_dialog(save_desktop)
     save_dialog_handle = save_dialog.handle
     file_name.set_focus()
@@ -757,10 +785,11 @@ def read_image_info(window, image_path: str) -> Dict[str, str]:
 
 
 def read_image_controls(
-    window, mouse, rectangle
+    window, mouse, rectangle, reset_gamma: bool = True
 ) -> Dict[str, Optional[Union[float, bool]]]:
-    click_window_position(mouse, rectangle, CONTROLS_RESET_POSITION)
-    time.sleep(INFO_RENDER_DELAY)
+    if reset_gamma:
+        click_window_position(mouse, rectangle, CONTROLS_RESET_POSITION)
+        time.sleep(INFO_RENDER_DELAY)
     try:
         return extract_image_controls(window)
     except ValueError as error:
@@ -768,10 +797,12 @@ def read_image_controls(
 
 
 def read_image_controls_with_retry(
-    window, mouse, rectangle
+    window, mouse, rectangle, reset_gamma: bool = True
 ) -> Dict[str, Optional[Union[float, bool]]]:
     try:
-        return read_image_controls(window, mouse, rectangle)
+        return read_image_controls(
+            window, mouse, rectangle, reset_gamma=reset_gamma
+        )
     except OSError:
         if image_controls_panel_visible(window):
             raise
@@ -779,7 +810,70 @@ def read_image_controls_with_retry(
     window.set_focus()
     window.type_keys("{I}", vk_packet=False)
     time.sleep(INFO_RENDER_DELAY)
-    return read_image_controls(window, mouse, rectangle)
+    return read_image_controls(
+        window, mouse, rectangle, reset_gamma=reset_gamma
+    )
+
+
+def read_colour_profile_control_with_retry(
+    window,
+) -> Tuple[Optional[bool], Tuple[float, float], float, float]:
+    for attempt in range(CONTROLS_READ_ATTEMPTS):
+        try:
+            return inspect_colour_profile_control(window)
+        except ValueError as error:
+            if attempt + 1 == CONTROLS_READ_ATTEMPTS:
+                raise OSError(
+                    f"could not read Image Controls: {error}"
+                ) from error
+            time.sleep(INFO_RENDER_DELAY)
+    raise RuntimeError("Image Controls retry loop ended unexpectedly")
+
+
+def prepare_colour_profile(window, mouse, rectangle, requested: bool) -> None:
+    window.set_focus()
+    window.type_keys("{I}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+    try:
+        current, position, profile_left, profile_y = (
+            read_colour_profile_control_with_retry(window)
+        )
+        if current is None:
+            if requested:
+                raise OSError(
+                    "--colour_profile true requested, but the control is "
+                    "disabled"
+                )
+            return
+        if current != requested:
+            click_window_position(
+                mouse, rectangle, position
+            )
+            time.sleep(INFO_RENDER_DELAY)
+            screenshot = window.capture_as_image().convert("RGB")
+            try:
+                updated = read_colour_profile_switch(
+                    screenshot, profile_left, profile_y
+                )
+            except ValueError as error:
+                raise OSError(
+                    f"could not verify Colour Profile state: {error}"
+                ) from error
+            if updated is None and requested:
+                raise OSError(
+                    "--colour_profile true requested, but the control is "
+                    "disabled"
+                )
+            if updated is not requested:
+                raise OSError(
+                    "could not set Colour Profile to "
+                    f"{'on' if requested else 'off'}"
+                )
+    finally:
+        if image_controls_panel_visible(window):
+            window.set_focus()
+            window.type_keys("{I}", vk_packet=False)
+            time.sleep(INFO_RENDER_DELAY)
 
 
 def finish_viewer(process, exit_delay, viewer_process_id) -> int:
@@ -935,6 +1029,15 @@ def main() -> int:
         help="export the opened slide as a JPEG to PATH",
     )
     parser.add_argument(
+        "--colour_profile",
+        type=parse_boolean,
+        metavar="TRUE|FALSE",
+        help=(
+            "set the Image Controls Colour Profile state before exporting "
+            "(requires --export)"
+        ),
+    )
+    parser.add_argument(
         "file",
         nargs="?",
         type=ndpi_file,
@@ -966,6 +1069,8 @@ def main() -> int:
         parser.error("--export cannot be combined with --settings")
     if args.export is not None and args.file is None:
         parser.error("--export requires an NDPI file")
+    if args.colour_profile is not None and args.export is None:
+        parser.error("--colour_profile requires --export")
 
     export_path = None
     if args.export is not None:
@@ -1009,7 +1114,9 @@ def main() -> int:
                     if args.exit_delay is not None
                     else 0.0
                 )
-            return run_export(command, export_path, exit_delay)
+            return run_export(
+                command, export_path, exit_delay, args.colour_profile
+            )
         if args.exit:
             delay = args.exit_delay if args.exit_delay is not None else 5.0
             return run_with_delayed_exit(command, delay)

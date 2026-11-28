@@ -1,3 +1,4 @@
+import argparse
 import ctypes
 import json
 import os
@@ -177,6 +178,77 @@ class TestDriverOptions(unittest.TestCase):
                 ndpview_driver.main()
         self.assertEqual(missing_slide.exception.code, 2)
 
+    def test_colour_profile_boolean_option_routes_to_export(self) -> None:
+        original_cwd = Path.cwd()
+        os.chdir(self.temp_dir.name)
+        try:
+            with patch("ndpview_driver.run_export", return_value=0) as export:
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "ndpview-driver",
+                        "--ndpview",
+                        "viewer.exe",
+                        "--colour_profile",
+                        "false",
+                        "--export",
+                        "export.jpg",
+                        "--exit",
+                        "slide.ndpi",
+                    ],
+                ):
+                    self.assertEqual(ndpview_driver.main(), 0)
+        finally:
+            os.chdir(original_cwd)
+
+        export.assert_called_once_with(
+            ["viewer.exe", str(self.slide.resolve())],
+            Path(self.temp_dir.name) / "export.jpg",
+            0.0,
+            False,
+        )
+
+    def test_colour_profile_boolean_parser_is_case_insensitive(self) -> None:
+        self.assertTrue(ndpview_driver.parse_boolean(" TRUE "))
+        self.assertFalse(ndpview_driver.parse_boolean("false"))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            ndpview_driver.parse_boolean("enabled")
+
+    def test_colour_profile_requires_export(self) -> None:
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "ndpview-driver",
+                "--colour_profile",
+                "false",
+                str(self.slide),
+            ],
+        ):
+            with self.assertRaises(SystemExit) as error:
+                ndpview_driver.main()
+
+        self.assertEqual(error.exception.code, 2)
+
+    def test_colour_profile_rejects_non_boolean_value(self) -> None:
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "ndpview-driver",
+                "--colour_profile",
+                "maybe",
+                "--export",
+                "export.jpg",
+                str(self.slide),
+            ],
+        ):
+            with self.assertRaises(SystemExit) as error:
+                ndpview_driver.main()
+
+        self.assertEqual(error.exception.code, 2)
+
     def test_info_controls_options_route_to_combined_workflow(self) -> None:
         with patch.object(
             sys,
@@ -261,6 +333,21 @@ class TestDriverOptions(unittest.TestCase):
             )
         )
 
+    def test_controls_panel_visibility_uses_its_dark_visual_region(self) -> None:
+        from PIL import Image
+
+        screenshot = Image.new("RGB", (1000, 800), (255, 255, 255))
+        window = MagicMock()
+        window.capture_as_image.return_value = screenshot
+        self.assertFalse(ndpview_driver.image_controls_panel_visible(window))
+
+        left, top, right, bottom = ndpview_driver.CONTROLS_PANEL_REGION
+        for x in range(round(1000 * left), round(1000 * right)):
+            for y in range(round(800 * top), round(800 * bottom)):
+                screenshot.putpixel((x, y), (45, 45, 45))
+
+        self.assertTrue(ndpview_driver.image_controls_panel_visible(window))
+
     def test_extract_image_controls_returns_only_gamma_and_profile(self) -> None:
         from PIL import Image
 
@@ -268,20 +355,166 @@ class TestDriverOptions(unittest.TestCase):
         for x in range(404, 410):
             for y in range(257, 263):
                 screenshot.putpixel((x, y), (255, 255, 255))
-        lines = [
-            (780.0, 354.0, 600.0, ["Colour", "Profile"]),
-        ]
         window = MagicMock()
         window.capture_as_image.return_value = screenshot
 
-        with patch(
-            "ndpview_driver.recognize_info_image", return_value=lines
-        ):
-            controls = ndpview_driver.extract_image_controls(window)
+        controls = ndpview_driver.extract_image_controls(window)
 
         self.assertEqual(
             controls,
             {"Default gamma": 1.0, "Colour profile": True},
+        )
+
+    def test_prepare_colour_profile_sets_requested_state_and_closes_panel(
+        self,
+    ) -> None:
+        for current, requested in (
+            (True, False),
+            (False, True),
+            (False, False),
+        ):
+            with self.subTest(current=current, requested=requested):
+                window = MagicMock()
+                events = []
+                window.set_focus.side_effect = lambda: events.append("focus")
+                window.type_keys.side_effect = (
+                    lambda key, **_kwargs: events.append(("key", key))
+                )
+                current_controls = {
+                    "Colour profile": current,
+                }
+
+                def read_controls(_window):
+                    events.append("read")
+                    return current_controls["Colour profile"], (
+                        0.4,
+                        0.3,
+                    ), 500.0, 300.0
+
+                def click_switch(*_args):
+                    events.append("click")
+
+                def verify_switch(_image, _label_left, _label_y):
+                    events.append("verify")
+                    return requested
+
+                with patch(
+                    "ndpview_driver.read_colour_profile_control_with_retry",
+                    side_effect=read_controls,
+                ) as read, patch(
+                    "ndpview_driver.read_colour_profile_switch",
+                    side_effect=verify_switch,
+                ), patch(
+                    "ndpview_driver.click_window_position",
+                    side_effect=click_switch,
+                ) as click, patch("ndpview_driver.time.sleep"):
+                    with patch(
+                        "ndpview_driver.image_controls_panel_visible",
+                        return_value=True,
+                    ):
+                        ndpview_driver.prepare_colour_profile(
+                            window, "mouse", "rectangle", requested
+                        )
+
+                read.assert_called_once_with(window)
+                if current != requested:
+                    click.assert_called_once_with(
+                        "mouse", "rectangle", (0.4, 0.3)
+                    )
+                    self.assertEqual(events[3:5], ["click", "verify"])
+                else:
+                    click.assert_not_called()
+                    self.assertNotIn("verify", events)
+                self.assertEqual(
+                    events[-2:],
+                    ["focus", ("key", "{I}")],
+                )
+                self.assertEqual(
+                    window.type_keys.call_args_list,
+                    [
+                        call("{I}", vk_packet=False),
+                        call("{I}", vk_packet=False),
+                    ],
+                )
+
+    def test_prepare_colour_profile_allows_disabled_false_but_rejects_true(
+        self,
+    ) -> None:
+        for requested in (False, True):
+            with self.subTest(requested=requested):
+                window = MagicMock()
+                with patch(
+                    "ndpview_driver.read_colour_profile_control_with_retry",
+                    return_value=(None, (0.4, 0.3), 500.0, 300.0),
+                ), patch("ndpview_driver.time.sleep"):
+                    with patch(
+                        "ndpview_driver.image_controls_panel_visible",
+                        return_value=True,
+                    ):
+                        if requested:
+                            with self.assertRaisesRegex(
+                                OSError, "control is disabled"
+                            ):
+                                ndpview_driver.prepare_colour_profile(
+                                    window,
+                                    "mouse",
+                                    "rectangle",
+                                    requested,
+                                )
+                        else:
+                            ndpview_driver.prepare_colour_profile(
+                                window,
+                                "mouse",
+                                "rectangle",
+                                requested,
+                            )
+
+                self.assertEqual(
+                    window.type_keys.call_args_list,
+                    [
+                        call("{I}", vk_packet=False),
+                        call("{I}", vk_packet=False),
+                    ],
+                )
+
+    def test_colour_profile_read_retries_without_toggling_panel(self) -> None:
+        window = MagicMock()
+        result = (False, (0.4, 0.3), 500.0, 300.0)
+        with patch(
+            "ndpview_driver.inspect_colour_profile_control",
+            side_effect=[
+                ValueError("panel is still rendering"),
+                ValueError("panel is still rendering"),
+                result,
+            ],
+        ) as inspect, patch("ndpview_driver.time.sleep") as sleep:
+            self.assertEqual(
+                ndpview_driver.read_colour_profile_control_with_retry(window),
+                result,
+            )
+
+        self.assertEqual(inspect.call_count, 3)
+        self.assertEqual(
+            sleep.call_args_list,
+            [
+                call(ndpview_driver.INFO_RENDER_DELAY),
+                call(ndpview_driver.INFO_RENDER_DELAY),
+            ],
+        )
+
+    def test_colour_profile_read_reports_persistent_ocr_failure(self) -> None:
+        window = MagicMock()
+        with patch(
+            "ndpview_driver.inspect_colour_profile_control",
+            side_effect=ValueError("could not recognize Colour Profile"),
+        ) as inspect, patch("ndpview_driver.time.sleep"):
+            with self.assertRaisesRegex(
+                OSError, "could not read Image Controls"
+            ):
+                ndpview_driver.read_colour_profile_control_with_retry(window)
+
+        self.assertEqual(
+            inspect.call_count, ndpview_driver.CONTROLS_READ_ATTEMPTS
         )
 
     def test_parse_info_ocr_lines_pairs_columns_and_inline_values(self) -> None:
@@ -796,6 +1029,7 @@ class TestDriverOptions(unittest.TestCase):
             ["viewer.exe", str(self.slide.resolve())],
             Path(self.temp_dir.name) / "export.jpg",
             None,
+            None,
         )
 
     def test_export_workflow_saves_and_leaves_viewer_open(self) -> None:
@@ -856,10 +1090,24 @@ class TestDriverOptions(unittest.TestCase):
         )
         pywinauto.mouse = MagicMock()
         output_path = Path(self.temp_dir.name) / "export.jpg"
+        workflow_events = []
+        pywinauto.mouse.click.side_effect = (
+            lambda **_kwargs: workflow_events.append("click")
+        )
+        window.type_keys.side_effect = (
+            lambda key, **_kwargs: workflow_events.append(key)
+        )
 
         with patch.dict(
             sys.modules, {"pywinauto": pywinauto}
-        ), patch("ndpview_driver.wait_for_export_completion") as wait_export:
+        ), patch(
+            "ndpview_driver.wait_for_export_completion"
+        ) as wait_export, patch(
+            "ndpview_driver.prepare_colour_profile",
+            side_effect=lambda *_args: workflow_events.append(
+                "colour_profile"
+            ),
+        ) as prepare_colour_profile:
             with patch("ndpview_driver.os.name", "nt"):
                 with patch(
                     "ndpview_driver.subprocess.Popen", return_value=process
@@ -873,6 +1121,7 @@ class TestDriverOptions(unittest.TestCase):
                                     ["viewer.exe", str(self.slide)],
                                     output_path,
                                     None,
+                                    True,
                                 ),
                                 0,
                             )
@@ -884,15 +1133,30 @@ class TestDriverOptions(unittest.TestCase):
         self.assert_c_locale_environment(popen.call_args)
         wait_export.assert_not_called()
         window.maximize.assert_called_once_with()
-        window.set_focus.assert_called_once_with()
+        self.assertEqual(
+            window.set_focus.call_args_list, [call(), call()]
+        )
         viewer_desktop.window.assert_called_once_with(title="NDP.view 2")
         window.wait.assert_called_once_with(
             "exists visible enabled ready",
             timeout=ndpview_driver.SETTINGS_TIMEOUT,
         )
         window.rectangle.assert_called_once_with()
-        window.type_keys.assert_called_once_with("^e")
-        pywinauto.mouse.click.assert_called_once_with(coords=(724, 446))
+        prepare_colour_profile.assert_called_once_with(
+            window, pywinauto.mouse, rectangle, True
+        )
+        self.assertEqual(
+            workflow_events,
+            ["colour_profile", "click", "^e", "click"],
+        )
+        window.type_keys.assert_called_once_with("^e", vk_packet=False)
+        self.assertEqual(
+            pywinauto.mouse.click.call_args_list,
+            [
+                call(coords=(317, 394)),
+                call(coords=(724, 446)),
+            ],
+        )
         self.assertEqual(
             pywinauto.Desktop.call_args_list,
             [call(backend="win32"), call(backend="uia")],
@@ -1017,7 +1281,7 @@ class TestDriverOptions(unittest.TestCase):
                     os.chdir(original_cwd)
 
         export.assert_called_once_with(
-            ["viewer.exe", str(self.slide.resolve())], output_path, 0.0
+            ["viewer.exe", str(self.slide.resolve())], output_path, 0.0, None
         )
 
     def test_export_option_honors_explicit_exit_delay(self) -> None:
@@ -1050,6 +1314,7 @@ class TestDriverOptions(unittest.TestCase):
             ],
             output_path,
             2.0,
+            None,
         )
 
     def test_export_requires_slide_and_unused_output_path(self) -> None:
