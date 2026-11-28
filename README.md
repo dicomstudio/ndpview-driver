@@ -37,7 +37,35 @@ poetry run ndpview-driver --exit
 poetry run ndpview-driver --exit --exit-delay 10
 ```
 
+Apply the English language setting and then close the viewer:
+
+```sh
+poetry run ndpview-driver --settings language=english
+```
+
+`--settings` starts NDP.view2 without a slide, opens Settings with `P`, selects
+Language > English, and closes the viewer. This requires Windows; NDP.view2's
+custom-rendered Settings panel is driven with window-relative mouse clicks.
+
 If NDP.view2 is installed elsewhere, provide its path with `--ndpview`.
+
+## GUI automation findings
+
+NDP.view2's Settings panel is custom-rendered: UI Automation exposes the
+viewer window but not the panel's Language tab or language choices. After
+pressing `P`, the driver therefore uses mouse clicks relative to the maximized
+viewer window instead of searching for named controls.
+
+The Language tab is near 15% of the window width and 52% of its height. The
+English choice is near 40% of the width and 31% of the height. This position
+hits the UK-flag tile in the French layout and the `English` label in the
+narrower English layout; the separate US-flag tile is labelled `English (US)`.
+These positions were measured from the NDP.view2 Settings screen and may need
+recalibration if its layout changes.
+
+NDP.view2 reports that a restart is required after changing the language.
+`--settings` closes the viewer after selecting English, so the change takes
+effect the next time it is launched.
 
 ## Keyboard shortcuts
 
