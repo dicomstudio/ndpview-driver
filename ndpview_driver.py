@@ -9,7 +9,7 @@ import tempfile
 import time
 from statistics import median
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 
 DEFAULT_NDPVIEW = "c:/Program Files/Hamamatsu/NDP.view/NDPView2.exe"
@@ -46,10 +46,20 @@ INFO_FIELDS = (
     "Writing time",
     "Total time",
 )
-# Positions measured from the maximized viewer; its Settings panel is custom-rendered.
+# Positions measured from the maximized viewer; Settings and Controls are custom-rendered.
 LANGUAGE_TAB_POSITION = (0.153, 0.521)
 ENGLISH_LANGUAGE_POSITION = (0.395, 0.306)
 EXPORT_OK_POSITION = (0.465, 0.456)
+CONTROLS_RESET_POSITION = (0.405, 0.386)
+# NDP.view2's Reset button restores Gamma Correction to 1.0.
+CONTROLS_RESET_GAMMA = 1.0
+
+
+def ndpview_environment() -> Dict[str, str]:
+    environment = os.environ.copy()
+    environment["LANG"] = "C"
+    environment["LC_NUMERIC"] = "C"
+    return environment
 
 
 def ndpi_file(value: str) -> Path:
@@ -352,6 +362,86 @@ def normalize_info_values(info: Dict[str, str], filename: str) -> Dict[str, str]
     return normalized
 
 
+def find_ocr_line(
+    lines: List[Tuple[float, float, float, List[str]]],
+    labels: Tuple[str, ...],
+) -> Tuple[float, float, float, List[str]]:
+    normalized_labels = tuple(normalize_info_label(label) for label in labels)
+    for line in lines:
+        line_text = normalize_info_label(" ".join(line[3]))
+        if any(label in line_text for label in normalized_labels):
+            return line
+    raise ValueError(
+        f"could not recognize {' or '.join(labels)} in Image Controls"
+    )
+
+
+def read_colour_profile_switch(
+    image, label_left: float, label_y: float
+) -> Optional[bool]:
+    width, height = image.size
+    left = round(label_left - width * 0.03)
+    right = round(label_left - width * 0.004)
+    top = round(label_y - height * 0.01)
+    bottom = round(label_y + height * 0.01)
+    middle = (left + right) // 2
+    x_margin = max(1, round(width * 0.004))
+    y_margin = max(1, round(height * 0.003))
+
+    def count_white_pixels(box: Tuple[int, int, int, int]) -> int:
+        return sum(
+            1
+            for x in range(box[0], box[2])
+            for y in range(box[1], box[3])
+            if min(image.getpixel((x, y))) >= 210
+        )
+
+    left_count = count_white_pixels(
+        (left + x_margin, top + y_margin, middle, bottom - y_margin)
+    )
+    right_count = count_white_pixels(
+        (middle, top + y_margin, right - x_margin, bottom - y_margin)
+    )
+    strongest = max(left_count, right_count)
+    if strongest < 4:
+        return None
+    if abs(left_count - right_count) < strongest * 0.35:
+        raise ValueError("could not determine the Colour Profile toggle state")
+    return right_count > left_count
+
+
+def extract_image_controls(
+    window,
+) -> Dict[str, Optional[Union[float, bool]]]:
+    from PIL import Image
+
+    screenshot = window.capture_as_image().convert("RGB")
+    panel_left = round(screenshot.width * 0.3)
+    panel_top = 0
+    panel_right = round(screenshot.width * 0.57)
+    panel_bottom = round(screenshot.height * 0.46)
+    panel = screenshot.crop(
+        (panel_left, panel_top, panel_right, panel_bottom)
+    )
+    scale = 3
+    enlarged_panel = panel.resize(
+        (panel.width * scale, panel.height * scale),
+        Image.Resampling.LANCZOS,
+    )
+    lines = recognize_info_image(enlarged_panel)
+    profile_line = find_ocr_line(
+        lines, ("Colour Profile", "Color Profile")
+    )
+    profile_left = panel_left + profile_line[1] / scale
+    profile_y = panel_top + profile_line[0] / scale
+    return {
+        "Default gamma": CONTROLS_RESET_GAMMA,
+        "Colour profile": read_colour_profile_switch(
+            screenshot, profile_left, profile_y
+        ),
+    }
+
+
 def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
     try:
         from winsdk.windows.graphics.imaging import BitmapDecoder
@@ -359,7 +449,8 @@ def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
         from winsdk.windows.storage import StorageFile
     except ImportError as error:
         raise OSError(
-            "Windows OCR is required for --info; install project dependencies"
+            "Windows OCR is required for --info and --controls; "
+            "install project dependencies"
         ) from error
 
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
@@ -541,7 +632,7 @@ def run_settings(command: List[str], setting: Tuple[str, str]) -> int:
             "pywinauto is required for --settings; install project dependencies"
         ) from error
 
-    process = subprocess.Popen(command)
+    process = subprocess.Popen(command, env=ndpview_environment())
     window = wait_for_viewer_window(Desktop(backend="win32"))
     viewer_process_id = window.process_id()
     window.maximize()
@@ -596,7 +687,7 @@ def run_export(
             "pywinauto is required for --export; install project dependencies"
         ) from error
 
-    process = subprocess.Popen(command)
+    process = subprocess.Popen(command, env=ndpview_environment())
     window = wait_for_viewer_window(Desktop(backend="win32"))
     viewer_process_id = window.process_id()
     window.maximize()
@@ -639,7 +730,7 @@ def run_info(command: List[str], exit_delay: Optional[float]) -> int:
             "pywinauto is required for --info; install project dependencies"
         ) from error
 
-    process = subprocess.Popen(command)
+    process = subprocess.Popen(command, env=ndpview_environment())
     window = wait_for_viewer_window(Desktop(backend="win32"))
     viewer_process_id = window.process_id()
     window.maximize()
@@ -659,8 +750,46 @@ def run_info(command: List[str], exit_delay: Optional[float]) -> int:
     return 0 if return_code is None else return_code
 
 
+def run_controls(command: List[str], exit_delay: Optional[float]) -> int:
+    if os.name != "nt":
+        raise OSError("--controls is only supported on Windows")
+
+    try:
+        from pywinauto import Desktop, mouse
+    except ImportError as error:
+        raise OSError(
+            "pywinauto is required for --controls; "
+            "install project dependencies"
+        ) from error
+
+    process = subprocess.Popen(command, env=ndpview_environment())
+    window = wait_for_viewer_window(Desktop(backend="win32"))
+    viewer_process_id = window.process_id()
+    window.maximize()
+    window.set_focus()
+    rectangle = window.rectangle()
+    time.sleep(VIEWER_STARTUP_DELAY)
+    window.type_keys("i")
+    time.sleep(INFO_RENDER_DELAY)
+    click_window_position(mouse, rectangle, CONTROLS_RESET_POSITION)
+    time.sleep(INFO_RENDER_DELAY)
+
+    try:
+        controls = extract_image_controls(window)
+    except ValueError as error:
+        raise OSError(f"could not read Image Controls: {error}") from error
+    print(json.dumps(controls, ensure_ascii=False))
+
+    if exit_delay is not None:
+        return wait_for_process_exit(process, exit_delay, viewer_process_id)
+    return_code = process.poll()
+    return 0 if return_code is None else return_code
+
+
 def run_with_delayed_exit(command: List[str], delay: float) -> int:
-    return wait_for_process_exit(subprocess.Popen(command), delay)
+    return wait_for_process_exit(
+        subprocess.Popen(command, env=ndpview_environment()), delay
+    )
 
 
 def main() -> int:
@@ -675,15 +804,18 @@ def main() -> int:
     parser.add_argument(
         "--exit",
         action="store_true",
-        help="close after the operation; --info closes automatically",
+        help=(
+            "close after the operation; --info and --controls "
+            "close automatically"
+        ),
     )
     parser.add_argument(
         "--exit-delay",
         type=non_negative_seconds,
         metavar="SECONDS",
         help=(
-            "delay before closing with --exit or --info "
-            "(default: 5 seconds, 0 after info/export)"
+            "delay before closing with --exit, --info, or --controls "
+            "(default: 5 seconds, 0 after info/controls/export)"
         ),
     )
     parser.add_argument(
@@ -696,6 +828,14 @@ def main() -> int:
         "--info",
         action="store_true",
         help="print the opened slide's Image Info table as JSON, then close",
+    )
+    parser.add_argument(
+        "--controls",
+        action="store_true",
+        help=(
+            "print Image Controls gamma and Colour Profile state as JSON, "
+            "then close"
+        ),
     )
     parser.add_argument(
         "--export",
@@ -711,8 +851,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if args.exit_delay is not None and not (args.exit or args.info):
-        parser.error("--exit-delay requires --exit or --info")
+    if args.exit_delay is not None and not (
+        args.exit or args.info or args.controls
+    ):
+        parser.error("--exit-delay requires --exit, --info, or --controls")
     if args.settings is not None and args.file is not None:
         parser.error("--settings cannot be used with an NDPI file")
     if args.settings is not None and args.exit:
@@ -721,8 +863,16 @@ def main() -> int:
         parser.error("--info cannot be combined with --settings")
     if args.info and args.export is not None:
         parser.error("--info cannot be combined with --export")
+    if args.info and args.controls:
+        parser.error("--info cannot be combined with --controls")
     if args.info and args.file is None:
         parser.error("--info requires an NDPI file")
+    if args.controls and args.settings is not None:
+        parser.error("--controls cannot be combined with --settings")
+    if args.controls and args.export is not None:
+        parser.error("--controls cannot be combined with --export")
+    if args.controls and args.file is None:
+        parser.error("--controls requires an NDPI file")
     if args.export is not None and args.settings is not None:
         parser.error("--export cannot be combined with --settings")
     if args.export is not None and args.file is None:
@@ -752,6 +902,11 @@ def main() -> int:
                 args.exit_delay if args.exit_delay is not None else 0.0
             )
             return run_info(command, exit_delay)
+        if args.controls:
+            exit_delay = (
+                args.exit_delay if args.exit_delay is not None else 0.0
+            )
+            return run_controls(command, exit_delay)
         if export_path is not None:
             exit_delay = None
             if args.exit:
@@ -764,7 +919,9 @@ def main() -> int:
         if args.exit:
             delay = args.exit_delay if args.exit_delay is not None else 5.0
             return run_with_delayed_exit(command, delay)
-        return subprocess.run(command, check=False).returncode
+        return subprocess.run(
+            command, check=False, env=ndpview_environment()
+        ).returncode
     except TimeoutError as error:
         parser.error(str(error))
     except OSError as error:

@@ -27,7 +27,9 @@ poetry run ndpview-driver /path/to/slide.ndpi
 When a file is provided, the command checks that it exists and has an `.ndpi`
 extension, then passes it to NDP.view2. The default executable path is
 `c:/Program Files/Hamamatsu/NDP.view/NDPView2.exe` (the installation found
-on the development computer).
+on the development computer). NDP.view2 is launched with `LANG=C` and
+`LC_NUMERIC=C` in its process environment to request decimal-point numeric
+formatting; the driver's own environment is not changed.
 
 Use `--exit` to close the viewer after five seconds. Override the delay with
 `--exit-delay`:
@@ -57,6 +59,18 @@ poetry run ndpview-driver --info .\small2.ndpi
 the local Windows OCR engine, prints the JSON, then closes the viewer. The JSON
 keys and values are strings. Use `--exit-delay SECONDS` to wait before closing;
 the default delay for `--info` is zero.
+
+Read the Image Controls panel as a JSON object:
+
+```powershell
+poetry run ndpview-driver --controls .\small2.ndpi
+```
+
+`--controls` opens Image Controls with `I`, clicks `Reset` (which restores the
+gamma to `1.0`), reports that default and Colour profile as `true`, `false`, or
+`null` when the toggle is disabled, then closes the viewer. It uses the local
+Windows OCR engine and visual toggle-state detection. Use
+`--exit-delay SECONDS` to wait before closing; the default delay is zero.
 
 Export an opened slide as a JPEG:
 
