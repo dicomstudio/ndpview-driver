@@ -146,8 +146,8 @@ then PyPI. Configure Trusted Publishers for both indexes with repository
 `testpypi` and `pypi`, respectively. No API tokens are required.
 
 Update the version in `pyproject.toml`, then push a matching `v<version>` tag
-(for example, `v0.1.0`). The workflow runs the Windows unit tests, builds the
-distributions once, and publishes those same files to both indexes.
+(for example, `v0.1.0`). The workflow builds the distributions once and
+publishes those same files to both indexes.
 
 If NDP.view2 is installed elsewhere, provide its path with `--ndpview`.
 
