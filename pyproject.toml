@@ -8,6 +8,8 @@ packages = [{ include = "ndpview_driver.py" }]
 [tool.poetry.dependencies]
 python = ">=3.8"
 pywinauto = "^0.6.9"
+pillow = ">=10,<11"
+winsdk = {version = "1.0.0b10", markers = "sys_platform == 'win32'"}
 
 [tool.poetry.scripts]
 ndpview-driver = "ndpview_driver:main"

@@ -47,6 +47,17 @@ poetry run ndpview-driver --settings language=english
 Language > English, and closes the viewer. This requires Windows; NDP.view2's
 custom-rendered Settings panel is driven with window-relative mouse clicks.
 
+Print the selected slide's Image Info table as a JSON object:
+
+```powershell
+poetry run ndpview-driver --info .\small2.ndpi
+```
+
+`--info` opens Image Info with `F` and reads its English key/value table using
+the local Windows OCR engine, prints the JSON, then closes the viewer. The JSON
+keys and values are strings. Use `--exit-delay SECONDS` to wait before closing;
+the default delay for `--info` is zero.
+
 Export an opened slide as a JPEG:
 
 ```powershell

@@ -1,11 +1,14 @@
 import ctypes
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
 from ctypes import wintypes
+from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -49,6 +52,176 @@ class TestDriverOptions(unittest.TestCase):
         self.assertEqual(
             run.call_args.args,
             (["viewer.exe", str(self.slide.resolve())],),
+        )
+
+    def test_info_option_routes_slide_and_implicitly_exits(self) -> None:
+        original_cwd = Path.cwd()
+        os.chdir(self.temp_dir.name)
+        try:
+            with patch("ndpview_driver.run_info", return_value=0) as info:
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "ndpview-driver",
+                        "--ndpview",
+                        "viewer.exe",
+                        "--info",
+                        "slide.ndpi",
+                    ],
+                ):
+                    self.assertEqual(ndpview_driver.main(), 0)
+        finally:
+            os.chdir(original_cwd)
+
+        info.assert_called_once_with(
+            ["viewer.exe", str(self.slide.resolve())], 0.0
+        )
+
+    def test_info_option_accepts_exit_delay_without_exit_flag(self) -> None:
+        with patch("ndpview_driver.run_info", return_value=0) as info:
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "ndpview-driver",
+                    "--ndpview",
+                    "viewer.exe",
+                    "--info",
+                    "--exit-delay",
+                    "3",
+                    str(self.slide),
+                ],
+            ):
+                self.assertEqual(ndpview_driver.main(), 0)
+
+        info.assert_called_once_with(
+            ["viewer.exe", str(self.slide.resolve())], 3.0
+        )
+
+    def test_info_requires_slide(self) -> None:
+        with patch.object(sys, "argv", ["ndpview-driver", "--info"]):
+            with self.assertRaises(SystemExit) as error:
+                ndpview_driver.main()
+
+        self.assertEqual(error.exception.code, 2)
+
+    def test_exit_delay_still_requires_exit_outside_info(self) -> None:
+        with patch.object(
+            sys, "argv", ["ndpview-driver", "--exit-delay", "1"]
+        ):
+            with self.assertRaises(SystemExit) as error:
+                ndpview_driver.main()
+
+        self.assertEqual(error.exception.code, 2)
+
+    def test_parse_info_ocr_lines_pairs_columns_and_inline_values(self) -> None:
+        lines = [
+            (10.0, 10.0, 80.0, ["Reference"]),
+            (10.0, 185.0, 300.0, ["Subject", "ID#0380002", "EM"]),
+            (28.0, 10.0, 70.0, ["Files", "ize"]),
+            (28.0, 185.0, 245.0, ["72.3", "Mo"]),
+            (46.0, 10.0, 120.0, ["Focusing", "available"]),
+            (46.0, 185.0, 210.0, ["No"]),
+            (64.0, 10.0, 180.0, ["Creation", "date", "13/08/2024"]),
+            (82.0, 10.0, 80.0, ["Image", "Info"]),
+        ]
+
+        self.assertEqual(
+            ndpview_driver.parse_info_ocr_lines(lines),
+            {
+                "Reference": "Subject ID#0380002 EM",
+                "Filesize": "72.3 Mo",
+                "Focusing available": "No",
+                "Creation date": "13/08/2024",
+            },
+        )
+
+    def test_normalize_info_values_corrects_observed_ocr_errors(self) -> None:
+        info = {
+            "Filename": "sma112.ndpi",
+            "Reference": "subject ID#0380002 EM",
+            "Image size": "14336 Pixels x 32256 Pixels",
+            "Source lens": "40 X",
+            "Scanner model": "Nanozoomer S60 (C13210)",
+            "Colour profile": "C13210 Ml 00 default",
+            "Creation date": "13/08/2024 20: 17:20",
+            "Focusing time": "1 m 23 s",
+            "Scanning time": "18 s",
+            "Writing time": "os",
+            "Total time": "lm 41 s",
+        }
+
+        self.assertEqual(
+            ndpview_driver.normalize_info_values(info, "C:/slides/small2.ndpi"),
+            {
+                "Filename": "C:/slides/small2.ndpi",
+                "Reference": "Subject ID#0380002 EM",
+                "Image size": "14336 pixels x 32256 pixels",
+                "Source lens": "40x",
+                "Scanner model": "NanoZoomer S60 (C13210)",
+                "Colour profile": "C13210_MI_00 default",
+                "Creation date": "13/08/2024 20:17:20",
+                "Focusing time": "1 m 23 s",
+                "Scanning time": "18 s",
+                "Writing time": "0 s",
+                "Total time": "1 m 41 s",
+            },
+        )
+
+    def test_info_workflow_emits_json_then_closes_viewer(self) -> None:
+        process = MagicMock()
+        process.pid = 1234
+        process.poll.return_value = None
+        window = MagicMock()
+        window.process_id.return_value = 1234
+        viewer_desktop = MagicMock()
+        pywinauto = types.ModuleType("pywinauto")
+        pywinauto.Desktop = MagicMock(return_value=viewer_desktop)
+        info = {field: "value" for field in ndpview_driver.INFO_FIELDS}
+        info["Reference"] = "Subject 123"
+        output = StringIO()
+
+        with patch.dict(sys.modules, {"pywinauto": pywinauto}):
+            with patch("ndpview_driver.os.name", "nt"):
+                with patch(
+                    "ndpview_driver.subprocess.Popen", return_value=process
+                ) as popen:
+                    with patch(
+                        "ndpview_driver.wait_for_viewer_window",
+                        return_value=window,
+                    ):
+                        with patch(
+                            "ndpview_driver.extract_image_info",
+                            return_value=info,
+                        ):
+                            with patch("ndpview_driver.time.sleep"):
+                                with patch(
+                                    "ndpview_driver.wait_for_process_exit",
+                                    return_value=0,
+                                ) as wait_for_exit:
+                                    with redirect_stdout(output):
+                                        result = ndpview_driver.run_info(
+                                            ["viewer.exe", str(self.slide)],
+                                            0.0,
+                                        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            popen.call_args.args,
+            (["viewer.exe", str(self.slide)],),
+        )
+        window.maximize.assert_called_once_with()
+        window.set_focus.assert_called_once_with()
+        window.type_keys.assert_called_once_with("f")
+        wait_for_exit.assert_called_once_with(process, 0.0, 1234)
+        self.assertEqual(
+            output.getvalue(),
+            json.dumps(
+                ndpview_driver.normalize_info_values(info, str(self.slide)),
+                ensure_ascii=False,
+            )
+            + "\n",
         )
 
     def test_exit_requests_window_close_after_default_delay(self) -> None:
