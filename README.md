@@ -86,6 +86,18 @@ again to close that panel. It prints one JSON object with nested `info` and
 `controls` objects, then closes the viewer. Use `--exit-delay SECONDS` to
 change the default zero-second exit delay.
 
+Write a user-mode minidump of the viewer after opening a slide:
+
+```powershell
+poetry run ndpview-driver --dmp small2.DMP .\small2.ndpi --exit
+```
+
+`--dmp` writes a Windows `MiniDumpNormal` dump of the NDP.view2 process that
+owns the viewer window. The output path must end in `.dmp`, its directory must
+already exist, and an existing file is never overwritten. The viewer stays
+open unless `--exit` is provided. Minidumps may contain process data; treat
+them as sensitive.
+
 Export an opened slide as a JPEG:
 
 ```powershell

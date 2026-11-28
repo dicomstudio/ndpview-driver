@@ -1032,6 +1032,140 @@ class TestDriverOptions(unittest.TestCase):
             None,
         )
 
+    def test_dmp_option_resolves_output_and_passes_slide(self) -> None:
+        original_cwd = Path.cwd()
+        os.chdir(self.temp_dir.name)
+        try:
+            with patch("ndpview_driver.run_dmp", return_value=0) as run_dmp:
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "ndpview-driver",
+                        "--ndpview",
+                        "viewer.exe",
+                        "--dmp",
+                        "small2.DMP",
+                        "--exit",
+                        "slide.ndpi",
+                    ],
+                ):
+                    self.assertEqual(ndpview_driver.main(), 0)
+        finally:
+            os.chdir(original_cwd)
+
+        run_dmp.assert_called_once_with(
+            ["viewer.exe", str(self.slide.resolve())],
+            Path(self.temp_dir.name) / "small2.DMP",
+            0.0,
+        )
+
+    def test_dmp_requires_slide_and_dmp_extension(self) -> None:
+        with patch.object(
+            sys, "argv", ["ndpview-driver", "--dmp", "dump.dmp"]
+        ):
+            with self.assertRaises(SystemExit) as missing_slide:
+                ndpview_driver.main()
+        self.assertEqual(missing_slide.exception.code, 2)
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "ndpview-driver",
+                "--dmp",
+                "dump.txt",
+                str(self.slide),
+            ],
+        ):
+            with self.assertRaises(SystemExit) as invalid_extension:
+                ndpview_driver.main()
+        self.assertEqual(invalid_extension.exception.code, 2)
+
+    def test_dmp_rejects_existing_output_path(self) -> None:
+        dump_path = Path(self.temp_dir.name) / "existing.dmp"
+        dump_path.touch()
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "ndpview-driver",
+                "--dmp",
+                str(dump_path),
+                str(self.slide),
+            ],
+        ):
+            with self.assertRaises(SystemExit) as error:
+                ndpview_driver.main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_run_dmp_writes_dump_for_viewer_then_exits(self) -> None:
+        process = MagicMock()
+        process.pid = 1234
+        window = MagicMock()
+        window.process_id.return_value = 5678
+        viewer_desktop = MagicMock()
+        viewer_desktop.window.return_value = window
+        pywinauto = types.ModuleType("pywinauto")
+        pywinauto.Desktop = MagicMock(return_value=viewer_desktop)
+        dump_path = Path(self.temp_dir.name) / "slide.dmp"
+
+        with patch.dict(sys.modules, {"pywinauto": pywinauto}), patch(
+            "ndpview_driver.os.name", "nt"
+        ), patch(
+            "ndpview_driver.subprocess.Popen", return_value=process
+        ) as popen, patch(
+            "ndpview_driver.write_user_mode_minidump"
+        ) as write_dump, patch(
+            "ndpview_driver.wait_for_process_exit", return_value=0
+        ) as wait_exit, patch("ndpview_driver.time.sleep"):
+            self.assertEqual(
+                ndpview_driver.run_dmp(
+                    ["viewer.exe", str(self.slide)], dump_path, 0.0
+                ),
+                0,
+            )
+
+        self.assert_c_locale_environment(popen.call_args)
+        window.maximize.assert_called_once_with()
+        window.set_focus.assert_called_once_with()
+        write_dump.assert_called_once_with(5678, dump_path)
+        wait_exit.assert_called_once_with(process, 0.0, 5678)
+
+    def test_write_user_mode_minidump_uses_mini_dump_normal(self) -> None:
+        kernel32 = MagicMock()
+        kernel32.OpenProcess.return_value = wintypes.HANDLE(1234)
+        kernel32.CloseHandle.return_value = True
+        dbghelp = MagicMock()
+        dbghelp.MiniDumpWriteDump.return_value = True
+        msvcrt = types.ModuleType("msvcrt")
+        msvcrt.get_osfhandle = MagicMock(return_value=5678)
+        dump_path = Path(self.temp_dir.name) / "normal.dmp"
+
+        with patch.dict(sys.modules, {"msvcrt": msvcrt}), patch(
+            "ctypes.WinDLL",
+            side_effect=[kernel32, dbghelp],
+        ), patch("ndpview_driver.os.name", "nt"):
+            ndpview_driver.write_user_mode_minidump(4321, dump_path)
+
+        kernel32.OpenProcess.assert_called_once_with(
+            ndpview_driver.PROCESS_QUERY_INFORMATION
+            | ndpview_driver.PROCESS_VM_READ,
+            False,
+            4321,
+        )
+        msvcrt.get_osfhandle.assert_called_once()
+        dump_call = dbghelp.MiniDumpWriteDump.call_args
+        self.assertEqual(dump_call.args[1], 4321)
+        self.assertEqual(dump_call.args[2].value, 5678)
+        self.assertEqual(dump_call.args[3], ndpview_driver.MINIDUMP_NORMAL)
+        self.assertEqual(dump_call.args[4:], (None, None, None))
+        kernel32.CloseHandle.assert_called_once()
+        self.assertEqual(
+            kernel32.CloseHandle.call_args.args[0].value, 1234
+        )
+        self.assertTrue(dump_path.exists())
+
     def test_export_workflow_saves_and_leaves_viewer_open(self) -> None:
         process = MagicMock()
         process.pid = 1234

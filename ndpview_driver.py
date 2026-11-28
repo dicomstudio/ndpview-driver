@@ -56,6 +56,9 @@ EXPORT_OK_POSITION = (0.465, 0.456)
 CONTROLS_RESET_POSITION = (0.405, 0.386)
 CONTROLS_PANEL_REGION = (0.36, 0.03, 0.53, 0.44)
 COLOUR_PROFILE_LABEL_POSITION = (0.417, 0.323)
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_VM_READ = 0x0010
+MINIDUMP_NORMAL = 0
 # NDP.view2's Reset button restores Gamma Correction to 1.0.
 CONTROLS_RESET_GAMMA = 1.0
 
@@ -768,6 +771,100 @@ def run_export(
     return wait_for_process_exit(process, exit_delay, viewer_process_id)
 
 
+def write_user_mode_minidump(process_id: int, dump_path: Path) -> None:
+    if os.name != "nt":
+        raise OSError("--dmp is only supported on Windows")
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    dbghelp = ctypes.WinDLL("Dbghelp.dll", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    dbghelp.MiniDumpWriteDump.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    dbghelp.MiniDumpWriteDump.restype = wintypes.BOOL
+
+    process_handle = kernel32.OpenProcess(
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+        False,
+        process_id,
+    )
+    if not process_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    dump_created = False
+    try:
+        try:
+            with dump_path.open("xb") as dump_file:
+                dump_created = True
+                file_handle = wintypes.HANDLE(
+                    msvcrt.get_osfhandle(dump_file.fileno())
+                )
+                succeeded = dbghelp.MiniDumpWriteDump(
+                    process_handle,
+                    process_id,
+                    file_handle,
+                    MINIDUMP_NORMAL,
+                    None,
+                    None,
+                    None,
+                )
+                if not succeeded:
+                    raise ctypes.WinError(ctypes.get_last_error())
+        except OSError as error:
+            if dump_created:
+                try:
+                    dump_path.unlink()
+                except OSError as cleanup_error:
+                    raise OSError(
+                        f"{error}; could not remove incomplete minidump "
+                        f"{dump_path}: {cleanup_error}"
+                    ) from cleanup_error
+            raise
+    finally:
+        if not kernel32.CloseHandle(process_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def run_dmp(
+    command: List[str],
+    dump_path: Path,
+    exit_delay: Optional[float],
+) -> int:
+    if os.name != "nt":
+        raise OSError("--dmp is only supported on Windows")
+
+    try:
+        from pywinauto import Desktop
+    except ImportError as error:
+        raise OSError(
+            "pywinauto is required for --dmp; install project dependencies"
+        ) from error
+
+    process, window, viewer_process_id = start_viewer(
+        command, Desktop(backend="win32")
+    )
+    write_user_mode_minidump(viewer_process_id, dump_path)
+    print(f"Wrote user-mode minidump to {dump_path}")
+    return wait_for_process_exit(process, exit_delay, viewer_process_id)
+
+
 def start_viewer(command: List[str], desktop):
     process = subprocess.Popen(command, env=ndpview_environment())
     window = wait_for_viewer_window(desktop)
@@ -1000,7 +1097,8 @@ def main() -> int:
         metavar="SECONDS",
         help=(
             "delay before closing with --exit, --info, or --controls "
-            "(default: 5 seconds, 0 after info/controls/export)"
+            "(default: 5 seconds, 0 after info/controls or with --exit "
+            "for export/dmp)"
         ),
     )
     parser.add_argument(
@@ -1027,6 +1125,12 @@ def main() -> int:
         type=Path,
         metavar="PATH",
         help="export the opened slide as a JPEG to PATH",
+    )
+    parser.add_argument(
+        "--dmp",
+        type=Path,
+        metavar="PATH",
+        help="write a user-mode minidump of the opened viewer process",
     )
     parser.add_argument(
         "--colour_profile",
@@ -1057,18 +1161,28 @@ def main() -> int:
         parser.error("--info cannot be combined with --settings")
     if args.info and args.export is not None:
         parser.error("--info cannot be combined with --export")
+    if args.info and args.dmp is not None:
+        parser.error("--info cannot be combined with --dmp")
     if args.info and args.file is None:
         parser.error("--info requires an NDPI file")
     if args.controls and args.settings is not None:
         parser.error("--controls cannot be combined with --settings")
     if args.controls and args.export is not None:
         parser.error("--controls cannot be combined with --export")
+    if args.controls and args.dmp is not None:
+        parser.error("--controls cannot be combined with --dmp")
     if args.controls and args.file is None:
         parser.error("--controls requires an NDPI file")
     if args.export is not None and args.settings is not None:
         parser.error("--export cannot be combined with --settings")
+    if args.dmp is not None and args.settings is not None:
+        parser.error("--dmp cannot be combined with --settings")
     if args.export is not None and args.file is None:
         parser.error("--export requires an NDPI file")
+    if args.dmp is not None and args.file is None:
+        parser.error("--dmp requires an NDPI file")
+    if args.dmp is not None and args.export is not None:
+        parser.error("--dmp cannot be combined with --export")
     if args.colour_profile is not None and args.export is None:
         parser.error("--colour_profile requires --export")
 
@@ -1083,6 +1197,16 @@ def main() -> int:
             )
         if export_path.exists():
             parser.error(f"--export target already exists: {export_path}")
+
+    dump_path = None
+    if args.dmp is not None:
+        dump_path = args.dmp.expanduser().resolve()
+        if dump_path.suffix.lower() != ".dmp":
+            parser.error("--dmp path must have a .dmp extension")
+        if not dump_path.parent.is_dir():
+            parser.error(f"--dmp directory does not exist: {dump_path.parent}")
+        if dump_path.exists():
+            parser.error(f"--dmp target already exists: {dump_path}")
 
     command = [args.ndpview]
     if args.file is not None:
@@ -1106,6 +1230,15 @@ def main() -> int:
                 args.exit_delay if args.exit_delay is not None else 0.0
             )
             return run_controls(command, exit_delay)
+        if dump_path is not None:
+            exit_delay = None
+            if args.exit:
+                exit_delay = (
+                    args.exit_delay
+                    if args.exit_delay is not None
+                    else 0.0
+                )
+            return run_dmp(command, dump_path, exit_delay)
         if export_path is not None:
             exit_delay = None
             if args.exit:
