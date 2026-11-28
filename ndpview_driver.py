@@ -4,17 +4,24 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 DEFAULT_NDPVIEW = "c:/Program Files/Hamamatsu/NDP.view/NDPView2.exe"
-WM_SYSCOMMAND = 0x0112
-SC_CLOSE = 0xF060
+WM_CLOSE = 0x0010
 SETTINGS_TIMEOUT = 30.0
+WINDOW_CLOSE_TIMEOUT = 30.0
 SETTINGS_RENDER_DELAY = 0.5
+EXPORT_STARTUP_DELAY = 1.0
+EXPORT_DIALOG_DELAY = 1.0
+EXPORT_FOLDER_NAVIGATION_DELAY = 1.0
+EXPORT_COMPLETION_TIMEOUT = 1800.0
+EXPORT_STABLE_DURATION = 0.5
+EXPORT_POLL_INTERVAL = 0.1
 # Positions measured from the maximized viewer; its Settings panel is custom-rendered.
 LANGUAGE_TAB_POSITION = (0.153, 0.521)
 ENGLISH_LANGUAGE_POSITION = (0.395, 0.306)
+EXPORT_OK_POSITION = (0.465, 0.456)
 
 
 def ndpi_file(value: str) -> Path:
@@ -54,7 +61,7 @@ def parse_setting(value: str) -> Tuple[str, str]:
     return setting
 
 
-def request_window_close(process_id: int) -> None:
+def request_window_close(process_id: int) -> bool:
     """Request a normal close of a visible window belonging to the viewer process."""
     if os.name != "nt":
         raise OSError("--exit is only supported on Windows")
@@ -98,11 +105,81 @@ def request_window_close(process_id: int) -> None:
     if not user32.EnumWindows(callback, 0):
         raise ctypes.WinError(ctypes.get_last_error())
     if not process_windows:
-        raise OSError(f"no visible window found for process {process_id}")
-    if not user32.PostMessageW(
-        process_windows[0], WM_SYSCOMMAND, SC_CLOSE, 0
-    ):
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        process_handle = kernel32.OpenProcess(0x00100000, False, process_id)
+        if not process_handle:
+            error = ctypes.get_last_error()
+            if error == 87:
+                return False
+            raise ctypes.WinError(error)
+
+        try:
+            wait_result = kernel32.WaitForSingleObject(process_handle, 0)
+            error = ctypes.get_last_error()
+        finally:
+            kernel32.CloseHandle(process_handle)
+
+        if wait_result == 0:
+            return False
+        if wait_result == 258:
+            raise OSError(
+                f"process {process_id} is running but has no visible window"
+            )
+        raise ctypes.WinError(error)
+    if not user32.PostMessageW(process_windows[0], WM_CLOSE, 0, 0):
         raise ctypes.WinError(ctypes.get_last_error())
+    return True
+
+
+def wait_for_windows_process_exit(process_id: int, timeout: float) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    process_handle = kernel32.OpenProcess(0x00100000, False, process_id)
+    if not process_handle:
+        error = ctypes.get_last_error()
+        if error == 87:
+            return
+        raise ctypes.WinError(error)
+
+    try:
+        wait_result = kernel32.WaitForSingleObject(
+            process_handle, round(timeout * 1000)
+        )
+    finally:
+        kernel32.CloseHandle(process_handle)
+
+    if wait_result == 0:
+        return
+    if wait_result == 258:
+        raise TimeoutError(
+            f"viewer process {process_id} did not exit within "
+            f"{timeout:g} seconds after the close request"
+        )
+    raise ctypes.WinError(ctypes.get_last_error())
 
 
 def click_window_position(mouse, rectangle, position: Tuple[float, float]) -> None:
@@ -114,6 +191,92 @@ def click_window_position(mouse, rectangle, position: Tuple[float, float]) -> No
     )
 
 
+def wait_for_viewer_window(desktop):
+    window = desktop.window(title="NDP.view 2")
+    window.wait("exists visible enabled ready", timeout=SETTINGS_TIMEOUT)
+    return window
+
+
+def find_dialog_control(dialog, automation_id, control_type):
+    return next(
+        (
+            control
+            for control in dialog.descendants(control_type=control_type)
+            if control.element_info.automation_id == automation_id
+        ),
+        None,
+    )
+
+
+def wait_for_export_save_dialog(desktop):
+    deadline = time.monotonic() + SETTINGS_TIMEOUT
+    while True:
+        for dialog in desktop.windows():
+            file_name = find_dialog_control(dialog, "1001", "Edit")
+            save_button = find_dialog_control(dialog, "1", "Button")
+            cancel_button = find_dialog_control(dialog, "2", "Button")
+            if file_name and save_button and cancel_button:
+                return dialog, file_name
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out waiting for the Windows Save dialog")
+        time.sleep(min(0.1, remaining))
+
+
+def wait_for_export_save_dialog_closed(desktop, dialog_handle) -> None:
+    deadline = time.monotonic() + SETTINGS_TIMEOUT
+    while True:
+        save_dialog_open = any(
+            window.handle == dialog_handle
+            and window.is_visible()
+            and find_dialog_control(window, "1001", "Edit")
+            and find_dialog_control(window, "1", "Button")
+            and find_dialog_control(window, "2", "Button")
+            for window in desktop.windows()
+        )
+        if not save_dialog_open:
+            return
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out waiting for the Windows Save dialog to close")
+        time.sleep(min(0.1, remaining))
+
+
+def wait_for_export_completion(output_path: Path) -> None:
+    deadline = time.monotonic() + EXPORT_COMPLETION_TIMEOUT
+    last_signature = None
+    stable_since = None
+
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError(
+                f"export did not finish within {EXPORT_COMPLETION_TIMEOUT:g} "
+                f"seconds: {output_path}"
+            )
+
+        try:
+            output_stat = output_path.stat()
+        except FileNotFoundError:
+            last_signature = None
+            stable_since = None
+        else:
+            signature = (output_stat.st_size, output_stat.st_mtime_ns)
+            if output_stat.st_size > 0:
+                if signature != last_signature:
+                    last_signature = signature
+                    stable_since = now
+                elif now - stable_since >= EXPORT_STABLE_DURATION:
+                    return
+            else:
+                last_signature = None
+                stable_since = None
+
+        time.sleep(min(EXPORT_POLL_INTERVAL, deadline - now))
+
+
 def run_settings(command: List[str], setting: Tuple[str, str]) -> int:
     if os.name != "nt":
         raise OSError("--settings is only supported on Windows")
@@ -121,18 +284,15 @@ def run_settings(command: List[str], setting: Tuple[str, str]) -> int:
         raise ValueError(f"unsupported setting: {setting[0]}={setting[1]}")
 
     try:
-        from pywinauto import Application, mouse
+        from pywinauto import Desktop, mouse
     except ImportError as error:
         raise OSError(
             "pywinauto is required for --settings; install project dependencies"
         ) from error
 
     process = subprocess.Popen(command)
-    app = Application(backend="win32").connect(
-        process=process.pid, timeout=SETTINGS_TIMEOUT
-    )
-    window = app.top_window()
-    window.wait("visible enabled ready", timeout=SETTINGS_TIMEOUT)
+    window = wait_for_viewer_window(Desktop(backend="win32"))
+    viewer_process_id = window.process_id()
     window.maximize()
     window.set_focus()
     rectangle = window.rectangle()
@@ -144,17 +304,81 @@ def run_settings(command: List[str], setting: Tuple[str, str]) -> int:
     click_window_position(mouse, rectangle, ENGLISH_LANGUAGE_POSITION)
     time.sleep(SETTINGS_RENDER_DELAY)
 
-    request_window_close(process.pid)
-    return process.wait()
+    return wait_for_process_exit(process, 0.0, viewer_process_id)
+
+
+def wait_for_process_exit(
+    process, delay: Optional[float] = None, viewer_process_id: Optional[int] = None
+) -> int:
+    if delay is None:
+        return process.wait()
+
+    target_process_id = viewer_process_id or process.pid
+    if target_process_id != process.pid:
+        time.sleep(delay)
+    else:
+        try:
+            return process.wait(timeout=delay)
+        except subprocess.TimeoutExpired:
+            pass
+
+    request_window_close(target_process_id)
+    wait_for_windows_process_exit(target_process_id, WINDOW_CLOSE_TIMEOUT)
+    try:
+        return process.wait(timeout=WINDOW_CLOSE_TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(
+            f"launched process {process.pid} did not exit after the viewer closed"
+        ) from error
+
+
+def run_export(
+    command: List[str], output_path: Path, exit_delay: Optional[float]
+) -> int:
+    if os.name != "nt":
+        raise OSError("--export is only supported on Windows")
+
+    try:
+        from pywinauto import Desktop, mouse
+    except ImportError as error:
+        raise OSError(
+            "pywinauto is required for --export; install project dependencies"
+        ) from error
+
+    process = subprocess.Popen(command)
+    window = wait_for_viewer_window(Desktop(backend="win32"))
+    viewer_process_id = window.process_id()
+    window.maximize()
+    window.set_focus()
+    rectangle = window.rectangle()
+    time.sleep(EXPORT_STARTUP_DELAY)
+    window.type_keys("^e")
+
+    time.sleep(EXPORT_DIALOG_DELAY)
+    click_window_position(mouse, rectangle, EXPORT_OK_POSITION)
+
+    save_desktop = Desktop(backend="uia")
+    save_dialog, file_name = wait_for_export_save_dialog(save_desktop)
+    save_dialog_handle = save_dialog.handle
+    file_name.set_focus()
+    file_name.type_keys(
+        "%d" + str(output_path.parent) + "{ENTER}", with_spaces=True
+    )
+    time.sleep(EXPORT_FOLDER_NAVIGATION_DELAY)
+    save_dialog, file_name = wait_for_export_save_dialog(save_desktop)
+    file_name.set_edit_text(output_path.name)
+    file_name.set_focus()
+    file_name.type_keys("{ENTER}")
+    wait_for_export_save_dialog_closed(save_desktop, save_dialog_handle)
+
+    if exit_delay is not None:
+        wait_for_export_completion(output_path)
+
+    return wait_for_process_exit(process, exit_delay, viewer_process_id)
 
 
 def run_with_delayed_exit(command: List[str], delay: float) -> int:
-    process = subprocess.Popen(command)
-    try:
-        return process.wait(timeout=delay)
-    except subprocess.TimeoutExpired:
-        request_window_close(process.pid)
-        return process.wait()
+    return wait_for_process_exit(subprocess.Popen(command), delay)
 
 
 def main() -> int:
@@ -169,19 +393,25 @@ def main() -> int:
     parser.add_argument(
         "--exit",
         action="store_true",
-        help="close the viewer after a delay (default: 5 seconds)",
+        help="close after export, or after five seconds otherwise",
     )
     parser.add_argument(
         "--exit-delay",
         type=non_negative_seconds,
         metavar="SECONDS",
-        help="delay before closing the viewer with --exit (default: 5)",
+        help="delay before closing with --exit (default: 5 seconds, 0 after export)",
     )
     parser.add_argument(
         "--settings",
         type=parse_setting,
         metavar="KEY=VALUE",
         help="apply a supported setting, then close the viewer",
+    )
+    parser.add_argument(
+        "--export",
+        type=Path,
+        metavar="PATH",
+        help="export the opened slide as a JPEG to PATH",
     )
     parser.add_argument(
         "file",
@@ -197,6 +427,22 @@ def main() -> int:
         parser.error("--settings cannot be used with an NDPI file")
     if args.settings is not None and args.exit:
         parser.error("--settings closes the viewer automatically; omit --exit")
+    if args.export is not None and args.settings is not None:
+        parser.error("--export cannot be combined with --settings")
+    if args.export is not None and args.file is None:
+        parser.error("--export requires an NDPI file")
+
+    export_path = None
+    if args.export is not None:
+        export_path = args.export.expanduser().resolve()
+        if export_path.suffix.lower() not in (".jpg", ".jpeg"):
+            parser.error("--export path must have a .jpg or .jpeg extension")
+        if not export_path.parent.is_dir():
+            parser.error(
+                f"--export directory does not exist: {export_path.parent}"
+            )
+        if export_path.exists():
+            parser.error(f"--export target already exists: {export_path}")
 
     command = [args.ndpview]
     if args.file is not None:
@@ -205,10 +451,21 @@ def main() -> int:
     try:
         if args.settings is not None:
             return run_settings(command, args.settings)
+        if export_path is not None:
+            exit_delay = None
+            if args.exit:
+                exit_delay = (
+                    args.exit_delay
+                    if args.exit_delay is not None
+                    else 0.0
+                )
+            return run_export(command, export_path, exit_delay)
         if args.exit:
             delay = args.exit_delay if args.exit_delay is not None else 5.0
             return run_with_delayed_exit(command, delay)
         return subprocess.run(command, check=False).returncode
+    except TimeoutError as error:
+        parser.error(str(error))
     except OSError as error:
         parser.error(f"could not launch NDP.view2: {error}")
 

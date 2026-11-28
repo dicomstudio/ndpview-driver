@@ -29,8 +29,8 @@ extension, then passes it to NDP.view2. The default executable path is
 `c:/Program Files/Hamamatsu/NDP.view/NDPView2.exe` (the installation found
 on the development computer).
 
-Use `--exit` to request that the viewer close after five seconds. Override the
-delay with `--exit-delay`:
+Use `--exit` to close the viewer after five seconds. Override the delay with
+`--exit-delay`:
 
 ```sh
 poetry run ndpview-driver --exit
@@ -46,6 +46,31 @@ poetry run ndpview-driver --settings language=english
 `--settings` starts NDP.view2 without a slide, opens Settings with `P`, selects
 Language > English, and closes the viewer. This requires Windows; NDP.view2's
 custom-rendered Settings panel is driven with window-relative mouse clicks.
+
+Export an opened slide as a JPEG:
+
+```powershell
+poetry run ndpview-driver --export export.jpg .\small.ndpi
+```
+
+`--export` opens the slide, invokes `Ctrl+E`, confirms the export options, and
+saves to the specified path. Relative output paths use the current working
+directory. The target directory must already exist, and an existing target is
+not overwritten. The viewer stays open after export unless `--exit` is given.
+The Windows Save dialog is located by its filename, Save, and Cancel control
+IDs rather than button captions, so localized labels (for example, in French
+Windows) do not affect the automation. The driver navigates to the output
+directory through the dialog's address bar, enters only the filename, then
+presses Enter while the filename field is focused. UI Automation may report
+the native Save dialog's controls under the viewer's window; after saving, the
+driver waits for those controls to disappear rather than for the viewer window
+itself to close.
+With `--exit`, it waits for the output file to become non-empty and stable
+before closing; the default extra delay is zero for exports (five seconds for
+other commands). Set `--exit-delay` to add a delay after the export completes.
+It reports a timeout if the export does not finish within 30 minutes or the
+viewer does not close within 30 seconds. Without `--exit`, the viewer remains
+open while the export runs.
 
 If NDP.view2 is installed elsewhere, provide its path with `--ndpview`.
 
