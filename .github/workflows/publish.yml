@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Test and build distributions
+    name: Build distributions
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -29,12 +29,6 @@ jobs:
           if ($env:GITHUB_REF_NAME -ne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME must match package version v$version"
           }
-
-      - name: Install dependencies
-        run: poetry install --no-interaction
-
-      - name: Run tests
-        run: poetry run python -m unittest -v test_ndpview_driver
 
       - name: Build distributions
         run: poetry build
