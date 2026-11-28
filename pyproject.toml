@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "ndpview-driver"
-version = "0.1.0"
+version = "0.2.0"
 description = "Scripts for working with nDPI"
 readme = "README.md"
 packages = [{ include = "ndpview_driver.py" }]
