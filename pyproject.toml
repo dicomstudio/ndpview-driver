@@ -1,0 +1,16 @@
+[tool.poetry]
+name = "ndpview-driver"
+version = "0.1.0"
+description = "Scripts for working with nDPI"
+readme = "README.md"
+packages = [{ include = "ndpview_driver.py" }]
+
+[tool.poetry.dependencies]
+python = ">=3.8"
+
+[tool.poetry.scripts]
+ndpview-driver = "ndpview_driver:main"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
