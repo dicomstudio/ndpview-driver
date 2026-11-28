@@ -55,10 +55,11 @@ Print the selected slide's Image Info table as a JSON object:
 poetry run ndpview-driver --info .\small2.ndpi
 ```
 
-`--info` opens Image Info with `F` and reads its English key/value table using
-the local Windows OCR engine, prints the JSON, then closes the viewer. The JSON
-keys and values are strings. Use `--exit-delay SECONDS` to wait before closing;
-the default delay for `--info` is zero.
+`--info` opens Image Info with `F`, reads its English key/value table using the
+local Windows OCR engine, then presses `F` again to close the panel before
+printing the JSON and closing the viewer. The JSON keys and values are strings.
+Use `--exit-delay SECONDS` to wait before closing; the default delay for
+`--info` is zero.
 
 Read the Image Controls panel as a JSON object:
 
@@ -68,9 +69,22 @@ poetry run ndpview-driver --controls .\small2.ndpi
 
 `--controls` opens Image Controls with `I`, clicks `Reset` (which restores the
 gamma to `1.0`), reports that default and Colour profile as `true`, `false`, or
-`null` when the toggle is disabled, then closes the viewer. It uses the local
-Windows OCR engine and visual toggle-state detection. Use
+`null` when the toggle is disabled, presses `I` again to close the panel, then
+closes the viewer. It uses the local Windows OCR engine and visual toggle-state
+detection. Use
 `--exit-delay SECONDS` to wait before closing; the default delay is zero.
+
+Request both dumps in one launch:
+
+```powershell
+poetry run ndpview-driver --info --controls .\small2.ndpi
+```
+
+The command presses `F` to open Image Info, reads it, then presses `F` again
+to close it. It then opens Image Controls with `I`, reads it, and presses `I`
+again to close that panel. It prints one JSON object with nested `info` and
+`controls` objects, then closes the viewer. Use `--exit-delay SECONDS` to
+change the default zero-second exit delay.
 
 Export an opened slide as a JPEG:
 

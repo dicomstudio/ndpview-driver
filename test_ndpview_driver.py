@@ -6,7 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from ctypes import wintypes
 from io import StringIO
 from pathlib import Path
@@ -171,12 +171,13 @@ class TestDriverOptions(unittest.TestCase):
             [ndpview_driver.DEFAULT_NDPVIEW, str(self.slide.resolve())], 3.0
         )
 
-    def test_controls_requires_slide_and_is_exclusive_with_info(self) -> None:
+    def test_controls_requires_slide(self) -> None:
         with patch.object(sys, "argv", ["ndpview-driver", "--controls"]):
             with self.assertRaises(SystemExit) as missing_slide:
                 ndpview_driver.main()
         self.assertEqual(missing_slide.exception.code, 2)
 
+    def test_info_controls_options_route_to_combined_workflow(self) -> None:
         with patch.object(
             sys,
             "argv",
@@ -187,9 +188,38 @@ class TestDriverOptions(unittest.TestCase):
                 str(self.slide),
             ],
         ):
-            with self.assertRaises(SystemExit) as conflicting_options:
-                ndpview_driver.main()
-        self.assertEqual(conflicting_options.exception.code, 2)
+            with patch(
+                "ndpview_driver.run_info_controls", return_value=0
+            ) as combined:
+                self.assertEqual(ndpview_driver.main(), 0)
+
+        combined.assert_called_once_with(
+            [ndpview_driver.DEFAULT_NDPVIEW, str(self.slide.resolve())],
+            0.0,
+        )
+
+    def test_info_controls_honors_explicit_exit_delay(self) -> None:
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "ndpview-driver",
+                "--info",
+                "--controls",
+                "--exit-delay",
+                "2",
+                str(self.slide),
+            ],
+        ):
+            with patch(
+                "ndpview_driver.run_info_controls", return_value=0
+            ) as combined:
+                self.assertEqual(ndpview_driver.main(), 0)
+
+        combined.assert_called_once_with(
+            [ndpview_driver.DEFAULT_NDPVIEW, str(self.slide.resolve())],
+            2.0,
+        )
 
     def test_exit_delay_still_requires_exit_outside_info(self) -> None:
         with patch.object(
@@ -314,9 +344,9 @@ class TestDriverOptions(unittest.TestCase):
         process.poll.return_value = None
         window = MagicMock()
         window.process_id.return_value = 1234
-        viewer_desktop = MagicMock()
+        desktop = MagicMock()
         pywinauto = types.ModuleType("pywinauto")
-        pywinauto.Desktop = MagicMock(return_value=viewer_desktop)
+        pywinauto.Desktop = MagicMock(return_value=desktop)
         info = {field: "value" for field in ndpview_driver.INFO_FIELDS}
         info["Reference"] = "Subject 123"
         output = StringIO()
@@ -352,8 +382,17 @@ class TestDriverOptions(unittest.TestCase):
         )
         self.assert_c_locale_environment(popen.call_args)
         window.maximize.assert_called_once_with()
-        window.set_focus.assert_called_once_with()
-        window.type_keys.assert_called_once_with("f")
+        self.assertEqual(
+            window.set_focus.call_args_list,
+            [call(), call()],
+        )
+        self.assertEqual(
+            window.type_keys.call_args_list,
+            [
+                call("{F}", vk_packet=False),
+                call("{F}", vk_packet=False),
+            ],
+        )
         wait_for_exit.assert_called_once_with(process, 0.0, 1234)
         self.assertEqual(
             output.getvalue(),
@@ -376,16 +415,28 @@ class TestDriverOptions(unittest.TestCase):
         controls = {"Default gamma": 1.0, "Colour profile": None}
         output = StringIO()
         workflow_events = []
-        window.type_keys.side_effect = lambda key: workflow_events.append(
-            ("key", key)
+        controls_attempts = 0
+        window.type_keys.side_effect = (
+            lambda key, **_kwargs: workflow_events.append(("key", key))
+        )
+        window.set_focus.side_effect = lambda: workflow_events.append(
+            ("focus",)
         )
 
         def click_reset(_mouse, _rectangle, position):
             workflow_events.append(("reset", position))
 
         def extract_controls(_window):
+            nonlocal controls_attempts
+            controls_attempts += 1
             workflow_events.append(("extract",))
+            if controls_attempts == 1:
+                raise ValueError("Image Controls panel did not open")
             return controls
+
+        def finish_controls(_process, _delay, _process_id):
+            workflow_events.append(("exit",))
+            return 0
 
         with patch.dict(sys.modules, {"pywinauto": pywinauto}):
             with patch("ndpview_driver.os.name", "nt"):
@@ -401,24 +452,28 @@ class TestDriverOptions(unittest.TestCase):
                             side_effect=extract_controls,
                         ):
                             with patch(
-                                "ndpview_driver.click_window_position",
-                                side_effect=click_reset,
-                            ) as click:
-                                with patch("ndpview_driver.time.sleep"):
-                                    with patch(
-                                        "ndpview_driver.wait_for_process_exit",
-                                        return_value=0,
-                                    ) as wait_for_exit:
-                                        with redirect_stdout(output):
-                                            result = (
-                                                ndpview_driver.run_controls(
-                                                    [
-                                                        "viewer.exe",
-                                                        str(self.slide),
-                                                    ],
-                                                    0.0,
+                                "ndpview_driver.image_controls_panel_visible",
+                                return_value=False,
+                            ):
+                                with patch(
+                                    "ndpview_driver.click_window_position",
+                                    side_effect=click_reset,
+                                ) as click:
+                                    with patch("ndpview_driver.time.sleep"):
+                                        with patch(
+                                            "ndpview_driver.wait_for_process_exit",
+                                            side_effect=finish_controls,
+                                        ) as wait_for_exit:
+                                            with redirect_stdout(output):
+                                                result = (
+                                                    ndpview_driver.run_controls(
+                                                        [
+                                                            "viewer.exe",
+                                                            str(self.slide),
+                                                        ],
+                                                        0.0,
+                                                    )
                                                 )
-                                            )
 
         self.assertEqual(result, 0)
         self.assertEqual(
@@ -427,24 +482,182 @@ class TestDriverOptions(unittest.TestCase):
         )
         self.assert_c_locale_environment(popen.call_args)
         window.maximize.assert_called_once_with()
-        window.set_focus.assert_called_once_with()
-        window.type_keys.assert_called_once_with("i")
+        self.assertEqual(
+            window.set_focus.call_args_list,
+            [call(), call(), call(), call()],
+        )
+        self.assertEqual(
+            window.type_keys.call_args_list,
+            [
+                call("{I}", vk_packet=False),
+                call("{I}", vk_packet=False),
+                call("{I}", vk_packet=False),
+            ],
+        )
         window.rectangle.assert_called_once_with()
-        click.assert_called_once_with(
-            pywinauto.mouse,
-            window.rectangle.return_value,
-            ndpview_driver.CONTROLS_RESET_POSITION,
+        self.assertEqual(
+            click.call_args_list,
+            [
+                call(
+                    pywinauto.mouse,
+                    window.rectangle.return_value,
+                    ndpview_driver.CONTROLS_RESET_POSITION,
+                ),
+                call(
+                    pywinauto.mouse,
+                    window.rectangle.return_value,
+                    ndpview_driver.CONTROLS_RESET_POSITION,
+                ),
+            ],
         )
         self.assertEqual(
             workflow_events,
             [
-                ("key", "i"),
+                ("focus",),
+                ("focus",),
+                ("key", "{I}"),
                 ("reset", ndpview_driver.CONTROLS_RESET_POSITION),
                 ("extract",),
+                ("focus",),
+                ("key", "{I}"),
+                ("reset", ndpview_driver.CONTROLS_RESET_POSITION),
+                ("extract",),
+                ("focus",),
+                ("key", "{I}"),
+                ("exit",),
             ],
         )
         wait_for_exit.assert_called_once_with(process, 0.0, 1234)
         self.assertEqual(output.getvalue(), json.dumps(controls) + "\n")
+
+    def test_info_controls_workflow_outputs_nested_json_in_sequence(self) -> None:
+        process = MagicMock()
+        process.poll.return_value = None
+        window = MagicMock()
+        desktop = MagicMock()
+        pywinauto = types.ModuleType("pywinauto")
+        pywinauto.Desktop = MagicMock(return_value=desktop)
+        pywinauto.mouse = MagicMock()
+        command = ["viewer.exe", str(self.slide)]
+        info = {field: "value" for field in ndpview_driver.INFO_FIELDS}
+        info["Reference"] = "Subject 123"
+        controls = {"Default gamma": 1.0, "Colour profile": True}
+        output = StringIO()
+        workflow_events = []
+        controls_attempts = 0
+        window.type_keys.side_effect = (
+            lambda key, **kwargs: workflow_events.append(
+                ("key", key, kwargs)
+            )
+        )
+        window.set_focus.side_effect = lambda: workflow_events.append(
+            ("focus",)
+        )
+        click_calls = []
+
+        def click_position(_mouse, _rectangle, position):
+            click_calls.append(position)
+            workflow_events.append(("click", position))
+
+        def extract_controls(_window):
+            nonlocal controls_attempts
+            controls_attempts += 1
+            workflow_events.append(("controls",))
+            if controls_attempts == 1:
+                raise ValueError("Image Controls panel did not open")
+            return controls
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"pywinauto": pywinauto}))
+            stack.enter_context(patch("ndpview_driver.os.name", "nt"))
+            start_viewer = stack.enter_context(
+                patch(
+                    "ndpview_driver.start_viewer",
+                    return_value=(process, window, 1234),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "ndpview_driver.extract_image_info",
+                    side_effect=lambda _window: (
+                        workflow_events.append(("info",)) or info
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "ndpview_driver.extract_image_controls",
+                    side_effect=extract_controls,
+                )
+            )
+            stack.enter_context(
+                patch("ndpview_driver.image_controls_panel_visible", return_value=False)
+            )
+            stack.enter_context(
+                patch(
+                    "ndpview_driver.click_window_position",
+                    side_effect=click_position,
+                )
+            )
+            stack.enter_context(patch("ndpview_driver.time.sleep"))
+            finish_viewer = stack.enter_context(
+                patch("ndpview_driver.finish_viewer", return_value=0)
+            )
+            with redirect_stdout(output):
+                result = ndpview_driver.run_info_controls(command, 0.0)
+
+        self.assertEqual(result, 0)
+        start_viewer.assert_called_once_with(command, desktop)
+        finish_viewer.assert_called_once_with(process, 0.0, 1234)
+        self.assertEqual(
+            click_calls,
+            [
+                ndpview_driver.CONTROLS_RESET_POSITION,
+                ndpview_driver.CONTROLS_RESET_POSITION,
+            ],
+        )
+        self.assertEqual(
+            window.type_keys.call_args_list,
+            [
+                call("{F}", vk_packet=False),
+                call("{F}", vk_packet=False),
+                call("{I}", vk_packet=False),
+                call("{I}", vk_packet=False),
+                call("{I}", vk_packet=False),
+            ],
+        )
+        self.assertEqual(
+            workflow_events,
+            [
+                ("key", "{F}", {"vk_packet": False}),
+                ("info",),
+                ("focus",),
+                ("key", "{F}", {"vk_packet": False}),
+                ("focus",),
+                ("key", "{I}", {"vk_packet": False}),
+                ("click", ndpview_driver.CONTROLS_RESET_POSITION),
+                ("controls",),
+                ("focus",),
+                ("key", "{I}", {"vk_packet": False}),
+                ("click", ndpview_driver.CONTROLS_RESET_POSITION),
+                ("controls",),
+                ("focus",),
+                ("key", "{I}", {"vk_packet": False}),
+            ],
+        )
+        self.assertEqual(
+            output.getvalue(),
+            json.dumps(
+                {
+                    "info": ndpview_driver.normalize_info_values(
+                        info, str(self.slide)
+                    ),
+                    "controls": controls,
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
 
     def test_exit_requests_window_close_after_default_delay(self) -> None:
         process = MagicMock()

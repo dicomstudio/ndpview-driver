@@ -410,9 +410,7 @@ def read_colour_profile_switch(
     return right_count > left_count
 
 
-def extract_image_controls(
-    window,
-) -> Dict[str, Optional[Union[float, bool]]]:
+def capture_image_controls_panel(window):
     from PIL import Image
 
     screenshot = window.capture_as_image().convert("RGB")
@@ -428,7 +426,30 @@ def extract_image_controls(
         (panel.width * scale, panel.height * scale),
         Image.Resampling.LANCZOS,
     )
-    lines = recognize_info_image(enlarged_panel)
+    return (
+        screenshot,
+        recognize_info_image(enlarged_panel),
+        panel_left,
+        panel_top,
+        scale,
+    )
+
+
+def image_controls_panel_visible(window) -> bool:
+    _, lines, _, _, _ = capture_image_controls_panel(window)
+    try:
+        find_ocr_line(lines, ("Colour Profile", "Color Profile"))
+    except ValueError:
+        return False
+    return True
+
+
+def extract_image_controls(
+    window,
+) -> Dict[str, Optional[Union[float, bool]]]:
+    screenshot, lines, panel_left, panel_top, scale = (
+        capture_image_controls_panel(window)
+    )
     profile_line = find_ocr_line(
         lines, ("Colour Profile", "Color Profile")
     )
@@ -719,6 +740,55 @@ def run_export(
     return wait_for_process_exit(process, exit_delay, viewer_process_id)
 
 
+def start_viewer(command: List[str], desktop):
+    process = subprocess.Popen(command, env=ndpview_environment())
+    window = wait_for_viewer_window(desktop)
+    viewer_process_id = window.process_id()
+    window.maximize()
+    window.set_focus()
+    time.sleep(VIEWER_STARTUP_DELAY)
+    return process, window, viewer_process_id
+
+
+def read_image_info(window, image_path: str) -> Dict[str, str]:
+    return normalize_info_values(
+        extract_image_info(window), image_path
+    )
+
+
+def read_image_controls(
+    window, mouse, rectangle
+) -> Dict[str, Optional[Union[float, bool]]]:
+    click_window_position(mouse, rectangle, CONTROLS_RESET_POSITION)
+    time.sleep(INFO_RENDER_DELAY)
+    try:
+        return extract_image_controls(window)
+    except ValueError as error:
+        raise OSError(f"could not read Image Controls: {error}") from error
+
+
+def read_image_controls_with_retry(
+    window, mouse, rectangle
+) -> Dict[str, Optional[Union[float, bool]]]:
+    try:
+        return read_image_controls(window, mouse, rectangle)
+    except OSError:
+        if image_controls_panel_visible(window):
+            raise
+
+    window.set_focus()
+    window.type_keys("{I}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+    return read_image_controls(window, mouse, rectangle)
+
+
+def finish_viewer(process, exit_delay, viewer_process_id) -> int:
+    if exit_delay is not None:
+        return wait_for_process_exit(process, exit_delay, viewer_process_id)
+    return_code = process.poll()
+    return 0 if return_code is None else return_code
+
+
 def run_info(command: List[str], exit_delay: Optional[float]) -> int:
     if os.name != "nt":
         raise OSError("--info is only supported on Windows")
@@ -730,24 +800,17 @@ def run_info(command: List[str], exit_delay: Optional[float]) -> int:
             "pywinauto is required for --info; install project dependencies"
         ) from error
 
-    process = subprocess.Popen(command, env=ndpview_environment())
-    window = wait_for_viewer_window(Desktop(backend="win32"))
-    viewer_process_id = window.process_id()
-    window.maximize()
-    window.set_focus()
-    time.sleep(VIEWER_STARTUP_DELAY)
-    window.type_keys("f")
-    time.sleep(INFO_RENDER_DELAY)
-
-    info = normalize_info_values(
-        extract_image_info(window), command[-1]
+    process, window, viewer_process_id = start_viewer(
+        command, Desktop(backend="win32")
     )
+    window.type_keys("{F}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+    info = read_image_info(window, command[-1])
+    window.set_focus()
+    window.type_keys("{F}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
     print(json.dumps(info, ensure_ascii=False))
-
-    if exit_delay is not None:
-        return wait_for_process_exit(process, exit_delay, viewer_process_id)
-    return_code = process.poll()
-    return 0 if return_code is None else return_code
+    return finish_viewer(process, exit_delay, viewer_process_id)
 
 
 def run_controls(command: List[str], exit_delay: Optional[float]) -> int:
@@ -762,28 +825,56 @@ def run_controls(command: List[str], exit_delay: Optional[float]) -> int:
             "install project dependencies"
         ) from error
 
-    process = subprocess.Popen(command, env=ndpview_environment())
-    window = wait_for_viewer_window(Desktop(backend="win32"))
-    viewer_process_id = window.process_id()
-    window.maximize()
-    window.set_focus()
+    process, window, viewer_process_id = start_viewer(
+        command, Desktop(backend="win32")
+    )
     rectangle = window.rectangle()
-    time.sleep(VIEWER_STARTUP_DELAY)
-    window.type_keys("i")
+    window.set_focus()
+    window.type_keys("{I}", vk_packet=False)
     time.sleep(INFO_RENDER_DELAY)
-    click_window_position(mouse, rectangle, CONTROLS_RESET_POSITION)
+    controls = read_image_controls_with_retry(window, mouse, rectangle)
+    window.set_focus()
+    window.type_keys("{I}", vk_packet=False)
     time.sleep(INFO_RENDER_DELAY)
+    print(json.dumps(controls, ensure_ascii=False))
+    return finish_viewer(process, exit_delay, viewer_process_id)
+
+
+def run_info_controls(command: List[str], exit_delay: Optional[float]) -> int:
+    if os.name != "nt":
+        raise OSError("--info and --controls are only supported on Windows")
 
     try:
-        controls = extract_image_controls(window)
-    except ValueError as error:
-        raise OSError(f"could not read Image Controls: {error}") from error
-    print(json.dumps(controls, ensure_ascii=False))
+        from pywinauto import Desktop, mouse
+    except ImportError as error:
+        raise OSError(
+            "pywinauto is required for --info and --controls; "
+            "install project dependencies"
+        ) from error
 
-    if exit_delay is not None:
-        return wait_for_process_exit(process, exit_delay, viewer_process_id)
-    return_code = process.poll()
-    return 0 if return_code is None else return_code
+    process, window, viewer_process_id = start_viewer(
+        command, Desktop(backend="win32")
+    )
+    rectangle = window.rectangle()
+
+    window.type_keys("{F}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+    info = read_image_info(window, command[-1])
+
+    window.set_focus()
+    window.type_keys("{F}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+    window.set_focus()
+    window.type_keys("{I}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+    controls = read_image_controls_with_retry(window, mouse, rectangle)
+
+    window.set_focus()
+    window.type_keys("{I}", vk_packet=False)
+    time.sleep(INFO_RENDER_DELAY)
+
+    print(json.dumps({"info": info, "controls": controls}, ensure_ascii=False))
+    return finish_viewer(process, exit_delay, viewer_process_id)
 
 
 def run_with_delayed_exit(command: List[str], delay: float) -> int:
@@ -863,8 +954,6 @@ def main() -> int:
         parser.error("--info cannot be combined with --settings")
     if args.info and args.export is not None:
         parser.error("--info cannot be combined with --export")
-    if args.info and args.controls:
-        parser.error("--info cannot be combined with --controls")
     if args.info and args.file is None:
         parser.error("--info requires an NDPI file")
     if args.controls and args.settings is not None:
@@ -897,6 +986,11 @@ def main() -> int:
     try:
         if args.settings is not None:
             return run_settings(command, args.settings)
+        if args.info and args.controls:
+            exit_delay = (
+                args.exit_delay if args.exit_delay is not None else 0.0
+            )
+            return run_info_controls(command, exit_delay)
         if args.info:
             exit_delay = (
                 args.exit_delay if args.exit_delay is not None else 0.0
