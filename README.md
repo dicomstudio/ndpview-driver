@@ -138,6 +138,17 @@ Controls before continuing and does not click `Reset`, so the gamma value is
 left unchanged.
 Viewer exit behavior follows `--exit` and `--exit-delay`.
 
+## Publishing
+
+The GitHub Actions workflow publishes tagged package versions to TestPyPI,
+then PyPI. Configure Trusted Publishers for both indexes with repository
+`dicomstudio/ndpview-driver`, workflow `publish.yml`, and environments
+`testpypi` and `pypi`, respectively. No API tokens are required.
+
+Update the version in `pyproject.toml`, then push a matching `v<version>` tag
+(for example, `v0.1.0`). The workflow runs the Windows unit tests, builds the
+distributions once, and publishes those same files to both indexes.
+
 If NDP.view2 is installed elsewhere, provide its path with `--ndpview`.
 
 ## GUI automation findings
