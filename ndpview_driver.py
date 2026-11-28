@@ -58,7 +58,7 @@ CONTROLS_PANEL_REGION = (0.36, 0.03, 0.53, 0.44)
 COLOUR_PROFILE_LABEL_POSITION = (0.417, 0.323)
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
-MINIDUMP_NORMAL = 0
+MINIDUMP_WITH_FULL_MEMORY = 0x00000002
 # NDP.view2's Reset button restores Gamma Correction to 1.0.
 CONTROLS_RESET_GAMMA = 1.0
 
@@ -820,7 +820,7 @@ def write_user_mode_minidump(process_id: int, dump_path: Path) -> None:
                     process_handle,
                     process_id,
                     file_handle,
-                    MINIDUMP_NORMAL,
+                    MINIDUMP_WITH_FULL_MEMORY,
                     None,
                     None,
                     None,
@@ -846,12 +846,13 @@ def run_dmp(
     command: List[str],
     dump_path: Path,
     exit_delay: Optional[float],
+    colour_profile: Optional[bool] = None,
 ) -> int:
     if os.name != "nt":
         raise OSError("--dmp is only supported on Windows")
 
     try:
-        from pywinauto import Desktop
+        from pywinauto import Desktop, mouse
     except ImportError as error:
         raise OSError(
             "pywinauto is required for --dmp; install project dependencies"
@@ -860,6 +861,10 @@ def run_dmp(
     process, window, viewer_process_id = start_viewer(
         command, Desktop(backend="win32")
     )
+    if colour_profile is not None:
+        prepare_colour_profile(
+            window, mouse, window.rectangle(), colour_profile
+        )
     write_user_mode_minidump(viewer_process_id, dump_path)
     print(f"Wrote user-mode minidump to {dump_path}")
     return wait_for_process_exit(process, exit_delay, viewer_process_id)
@@ -1183,8 +1188,12 @@ def main() -> int:
         parser.error("--dmp requires an NDPI file")
     if args.dmp is not None and args.export is not None:
         parser.error("--dmp cannot be combined with --export")
-    if args.colour_profile is not None and args.export is None:
-        parser.error("--colour_profile requires --export")
+    if (
+        args.colour_profile is not None
+        and args.export is None
+        and args.dmp is None
+    ):
+        parser.error("--colour_profile requires --export or --dmp")
 
     export_path = None
     if args.export is not None:
@@ -1238,7 +1247,9 @@ def main() -> int:
                     if args.exit_delay is not None
                     else 0.0
                 )
-            return run_dmp(command, dump_path, exit_delay)
+            return run_dmp(
+                command, dump_path, exit_delay, args.colour_profile
+            )
         if export_path is not None:
             exit_delay = None
             if args.exit:

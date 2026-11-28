@@ -89,14 +89,15 @@ change the default zero-second exit delay.
 Write a user-mode minidump of the viewer after opening a slide:
 
 ```powershell
-poetry run ndpview-driver --dmp small2.DMP .\small2.ndpi --exit
+poetry run ndpview-driver --colour_profile true --dmp small2.DMP .\small2.ndpi --exit
 ```
 
-`--dmp` writes a Windows `MiniDumpNormal` dump of the NDP.view2 process that
-owns the viewer window. The output path must end in `.dmp`, its directory must
-already exist, and an existing file is never overwritten. The viewer stays
-open unless `--exit` is provided. Minidumps may contain process data; treat
-them as sensitive.
+`--dmp` writes a Windows `MiniDumpWithFullMemory` dump of the NDP.view2 process
+that owns the viewer window. The output path must end in `.dmp`, its directory
+must already exist, and an existing file is never overwritten. The viewer
+stays open unless `--exit` is provided. Full-memory dumps can be large and may
+contain sensitive process data; treat them accordingly. `--colour_profile true|false` may be used with `--dmp` to
+set the Colour Profile control before the dump is written.
 
 Export an opened slide as a JPEG:
 
@@ -129,11 +130,12 @@ Set the Colour Profile state before exporting:
 poetry run ndpview-driver --colour_profile false --export export.jpg .\small.ndpi --exit
 ```
 
-`--colour_profile` accepts `true` or `false` and requires `--export`. Before
-exporting, the driver opens Image Controls with `I`, reads the current state,
-and toggles it if needed. A greyed-out control is accepted for `false`, but is
-an error for `true`. The driver closes Image Controls before starting the
-export and does not click `Reset`, so the gamma value is left unchanged.
+`--colour_profile` accepts `true` or `false` and requires `--export` or
+`--dmp`. Before exporting or dumping, the driver opens Image Controls with `I`,
+reads the current state, and toggles it if needed. A greyed-out control is
+accepted for `false`, but is an error for `true`. The driver closes Image
+Controls before continuing and does not click `Reset`, so the gamma value is
+left unchanged.
 Viewer exit behavior follows `--exit` and `--exit-delay`.
 
 If NDP.view2 is installed elsewhere, provide its path with `--ndpview`.

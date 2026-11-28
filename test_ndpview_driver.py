@@ -215,7 +215,7 @@ class TestDriverOptions(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             ndpview_driver.parse_boolean("enabled")
 
-    def test_colour_profile_requires_export(self) -> None:
+    def test_colour_profile_requires_export_or_dmp(self) -> None:
         with patch.object(
             sys,
             "argv",
@@ -1046,6 +1046,8 @@ class TestDriverOptions(unittest.TestCase):
                         "viewer.exe",
                         "--dmp",
                         "small2.DMP",
+                        "--colour_profile",
+                        "true",
                         "--exit",
                         "slide.ndpi",
                     ],
@@ -1058,6 +1060,7 @@ class TestDriverOptions(unittest.TestCase):
             ["viewer.exe", str(self.slide.resolve())],
             Path(self.temp_dir.name) / "small2.DMP",
             0.0,
+            True,
         )
 
     def test_dmp_requires_slide_and_dmp_extension(self) -> None:
@@ -1108,7 +1111,9 @@ class TestDriverOptions(unittest.TestCase):
         viewer_desktop.window.return_value = window
         pywinauto = types.ModuleType("pywinauto")
         pywinauto.Desktop = MagicMock(return_value=viewer_desktop)
+        pywinauto.mouse = MagicMock()
         dump_path = Path(self.temp_dir.name) / "slide.dmp"
+        events = []
 
         with patch.dict(sys.modules, {"pywinauto": pywinauto}), patch(
             "ndpview_driver.os.name", "nt"
@@ -1117,11 +1122,16 @@ class TestDriverOptions(unittest.TestCase):
         ) as popen, patch(
             "ndpview_driver.write_user_mode_minidump"
         ) as write_dump, patch(
-            "ndpview_driver.wait_for_process_exit", return_value=0
+            "ndpview_driver.prepare_colour_profile",
+            side_effect=lambda *_args: events.append("colour_profile"),
+        ) as prepare_colour_profile, patch(
+            "ndpview_driver.wait_for_process_exit",
+            side_effect=lambda *_args: events.append("exit") or 0,
         ) as wait_exit, patch("ndpview_driver.time.sleep"):
+            write_dump.side_effect = lambda *_args: events.append("dump")
             self.assertEqual(
                 ndpview_driver.run_dmp(
-                    ["viewer.exe", str(self.slide)], dump_path, 0.0
+                    ["viewer.exe", str(self.slide)], dump_path, 0.0, True
                 ),
                 0,
             )
@@ -1129,10 +1139,14 @@ class TestDriverOptions(unittest.TestCase):
         self.assert_c_locale_environment(popen.call_args)
         window.maximize.assert_called_once_with()
         window.set_focus.assert_called_once_with()
+        prepare_colour_profile.assert_called_once_with(
+            window, pywinauto.mouse, window.rectangle.return_value, True
+        )
         write_dump.assert_called_once_with(5678, dump_path)
         wait_exit.assert_called_once_with(process, 0.0, 5678)
+        self.assertEqual(events, ["colour_profile", "dump", "exit"])
 
-    def test_write_user_mode_minidump_uses_mini_dump_normal(self) -> None:
+    def test_write_user_mode_minidump_uses_full_memory_flag(self) -> None:
         kernel32 = MagicMock()
         kernel32.OpenProcess.return_value = wintypes.HANDLE(1234)
         kernel32.CloseHandle.return_value = True
@@ -1158,7 +1172,7 @@ class TestDriverOptions(unittest.TestCase):
         dump_call = dbghelp.MiniDumpWriteDump.call_args
         self.assertEqual(dump_call.args[1], 4321)
         self.assertEqual(dump_call.args[2].value, 5678)
-        self.assertEqual(dump_call.args[3], ndpview_driver.MINIDUMP_NORMAL)
+        self.assertEqual(dump_call.args[3], 0x00000002)
         self.assertEqual(dump_call.args[4:], (None, None, None))
         kernel32.CloseHandle.assert_called_once()
         self.assertEqual(
