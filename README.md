@@ -105,8 +105,20 @@ Export an opened slide as a JPEG:
 poetry run ndpview-driver --export export.jpg .\small.ndpi
 ```
 
+Choose TIFF or BMP instead with `--format`:
+
+```powershell
+poetry run ndpview-driver --format tiff --export export.tiff .\small2.ndpi --exit
+poetry run ndpview-driver --format bmp --export export.bmp .\small.ndpi --exit
+```
+
+`--format` requires `--export` and accepts `jpeg` (the default), `tiff`, or
+`bmp`, case-insensitively. The output extension must match the format: `.jpg`
+or `.jpeg`, `.tif` or `.tiff`, or `.bmp`, respectively.
+
 `--export` opens the slide, invokes `Ctrl+E`, confirms the export options, and
-saves to the specified path. Relative output paths use the current working
+selects the format in the Windows Save dialog before saving to the specified
+path. Relative output paths use the current working
 directory. The target directory must already exist, and an existing target is
 not overwritten. The viewer stays open after export unless `--exit` is given.
 The Windows Save dialog is located by its filename, Save, and Cancel control

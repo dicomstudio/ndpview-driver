@@ -207,6 +207,7 @@ class TestDriverOptions(unittest.TestCase):
             Path(self.temp_dir.name) / "export.jpg",
             0.0,
             False,
+            "jpeg",
         )
 
     def test_colour_profile_boolean_parser_is_case_insensitive(self) -> None:
@@ -1030,7 +1031,44 @@ class TestDriverOptions(unittest.TestCase):
             Path(self.temp_dir.name) / "export.jpg",
             None,
             None,
+            "jpeg",
         )
+
+    def test_export_formats_route_and_validate_extensions(self) -> None:
+        for export_format, extension in (
+            ("JPEG", ".jpeg"),
+            ("tiff", ".tif"),
+            ("TIFF", ".tiff"),
+            ("bmp", ".bmp"),
+        ):
+            with self.subTest(export_format=export_format, extension=extension):
+                output_path = Path(self.temp_dir.name) / ("export" + extension)
+                with patch("ndpview_driver.run_export", return_value=0) as export:
+                    with patch.object(
+                        sys, "argv",
+                        ["ndpview-driver", "--format", export_format,
+                         "--export", str(output_path), str(self.slide)],
+                    ):
+                        self.assertEqual(ndpview_driver.main(), 0)
+                export.assert_called_once_with(
+                    [ndpview_driver.DEFAULT_NDPVIEW, str(self.slide.resolve())],
+                    output_path, None, None, export_format.lower(),
+                )
+
+        for extra_args in (
+            ["--format", "tiff"],
+            ["--format", "png", "--export", "export.png"],
+            ["--format", "tiff", "--export", "export.jpg"],
+            ["--export", "export.tiff"],
+            ["--format", "bmp", "--export", "export.tiff"],
+        ):
+            with self.subTest(args=extra_args):
+                with patch.object(
+                    sys, "argv", ["ndpview-driver"] + extra_args + [str(self.slide)]
+                ):
+                    with self.assertRaises(SystemExit) as error:
+                        ndpview_driver.main()
+                self.assertEqual(error.exception.code, 2)
 
     def test_dmp_option_resolves_output_and_passes_slide(self) -> None:
         original_cwd = Path.cwd()
@@ -1206,11 +1244,17 @@ class TestDriverOptions(unittest.TestCase):
             "1001": file_name,
             "1": save_button,
             "2": cancel_button,
+            "FileTypeControlHost": MagicMock(),
         }
+        format_control = controls["FileTypeControlHost"]
+        format_control.selected_text.return_value = (
+            "Tagged Image File Format (*.tif,*.tiff)"
+        )
         control_types = {
             "1001": "Edit",
             "1": "Button",
             "2": "Button",
+            "FileTypeControlHost": "ComboBox",
         }
         for control_id, control in controls.items():
             control.element_info.automation_id = control_id
@@ -1237,7 +1281,7 @@ class TestDriverOptions(unittest.TestCase):
             side_effect=[viewer_desktop, save_desktop]
         )
         pywinauto.mouse = MagicMock()
-        output_path = Path(self.temp_dir.name) / "export.jpg"
+        output_path = Path(self.temp_dir.name) / "export.tiff"
         workflow_events = []
         pywinauto.mouse.click.side_effect = (
             lambda **_kwargs: workflow_events.append("click")
@@ -1270,6 +1314,7 @@ class TestDriverOptions(unittest.TestCase):
                                     output_path,
                                     None,
                                     True,
+                                    "tiff",
                                 ),
                                 0,
                             )
@@ -1324,6 +1369,7 @@ class TestDriverOptions(unittest.TestCase):
             ],
         )
         file_name.set_edit_text.assert_called_once_with(output_path.name)
+        format_control.select.assert_called_once_with(1)
         self.assertEqual(
             file_name.set_focus.call_args_list, [call(), call()]
         )
@@ -1331,6 +1377,29 @@ class TestDriverOptions(unittest.TestCase):
         save_button.type_keys.assert_not_called()
         process.wait.assert_called_once_with()
         close_window.assert_not_called()
+
+    def test_select_export_format_uses_and_checks_save_dialog_type(self) -> None:
+        dialog = MagicMock()
+        combo = MagicMock()
+        combo.element_info.automation_id = "FileTypeControlHost"
+        dialog.descendants.return_value = [combo]
+        for name, index, label in (
+            ("jpeg", 0, "JPEG Image (*.jpg,*.jpeg)"),
+            ("tiff", 1, "Tagged Image File Format (*.tif,*.tiff)"),
+            ("bmp", 2, "Windows Bitmap (*.bmp)"),
+        ):
+            with self.subTest(format=name):
+                combo.reset_mock()
+                combo.selected_text.return_value = label
+                ndpview_driver.select_export_format(dialog, name)
+                combo.select.assert_called_once_with(index)
+
+        combo.selected_text.return_value = "JPEG Image (*.jpg,*.jpeg)"
+        with self.assertRaisesRegex(OSError, "could not select export format"):
+            ndpview_driver.select_export_format(dialog, "tiff")
+        dialog.descendants.return_value = []
+        with self.assertRaisesRegex(OSError, "could not find the export format"):
+            ndpview_driver.select_export_format(dialog, "bmp")
 
     def test_save_dialog_is_found_by_language_independent_control_ids(self) -> None:
         def make_dialog(handle, present_ids):
@@ -1429,7 +1498,7 @@ class TestDriverOptions(unittest.TestCase):
                     os.chdir(original_cwd)
 
         export.assert_called_once_with(
-            ["viewer.exe", str(self.slide.resolve())], output_path, 0.0, None
+            ["viewer.exe", str(self.slide.resolve())], output_path, 0.0, None, "jpeg"
         )
 
     def test_export_option_honors_explicit_exit_delay(self) -> None:
@@ -1463,6 +1532,7 @@ class TestDriverOptions(unittest.TestCase):
             output_path,
             2.0,
             None,
+            "jpeg",
         )
 
     def test_export_requires_slide_and_unused_output_path(self) -> None:
