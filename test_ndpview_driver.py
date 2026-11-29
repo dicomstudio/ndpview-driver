@@ -1218,6 +1218,73 @@ class TestDriverOptions(unittest.TestCase):
         )
         self.assertTrue(dump_path.exists())
 
+    def test_export_ok_position_uses_dialog_labels_not_fixed_coordinates(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGB", (1000, 1000))
+        for button_y in (350, 460):
+            with self.subTest(button_y=button_y):
+                # OCR coordinates are relative to the doubled, cropped image.
+                title_y = (200 - 80) * 2
+                ok_y = (button_y - 80) * 2
+                lines = [(title_y, 400, 600, ["Export", "Image"])]
+                words = [
+                    (ok_y, 685, 715, "OK"),
+                    (ok_y, 845, 915, "ancel"),
+                ]
+                with patch(
+                    "ndpview_driver.recognize_image",
+                    return_value=(lines, words),
+                ):
+                    self.assertEqual(
+                        ndpview_driver.find_export_ok_position(image),
+                        (0.5, button_y / 1000),
+                    )
+
+    def test_export_ok_retries_and_never_clicks_unidentified_dialog(self) -> None:
+        image = MagicMock()
+        window = MagicMock()
+        window.capture_as_image.return_value.convert.return_value = image
+        mouse = MagicMock()
+        rectangle = MagicMock()
+        with patch(
+            "ndpview_driver.find_export_ok_position",
+            side_effect=[ValueError("not found"), (0.4, 0.3)],
+        ), patch("ndpview_driver.click_window_position") as click, patch(
+            "ndpview_driver.time.sleep"
+        ):
+            ndpview_driver.click_export_ok(window, mouse, rectangle)
+        click.assert_called_once_with(mouse, rectangle, (0.4, 0.3))
+        self.assertEqual(window.capture_as_image.call_count, 2)
+
+        with patch(
+            "ndpview_driver.find_export_ok_position",
+            side_effect=ValueError("not found"),
+        ), patch("ndpview_driver.click_window_position") as click, patch(
+            "ndpview_driver.time.sleep"
+        ):
+            with self.assertRaisesRegex(TimeoutError, "not found"):
+                ndpview_driver.click_export_ok(window, mouse, rectangle)
+        click.assert_not_called()
+
+    def test_export_ok_rejects_missing_or_ambiguous_labels(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGB", (1000, 1000))
+        title = (240, 400, 600, ["Export", "Image"])
+        ok = (540, 685, 715, "OK")
+        cancel = (540, 845, 915, "Cancel")
+        for lines, words in (
+            ([], [ok, cancel]),
+            ([title], [ok]),
+            ([title], [ok, (540, 745, 775, "OK"), cancel]),
+        ):
+            with self.subTest(lines=lines, words=words), patch(
+                "ndpview_driver.recognize_image", return_value=(lines, words)
+            ):
+                with self.assertRaisesRegex(ValueError, "uniquely locate"):
+                    ndpview_driver.find_export_ok_position(image)
+
     def test_export_workflow_saves_and_leaves_viewer_open(self) -> None:
         process = MagicMock()
         process.pid = 1234
@@ -1247,9 +1314,10 @@ class TestDriverOptions(unittest.TestCase):
             "FileTypeControlHost": MagicMock(),
         }
         format_control = controls["FileTypeControlHost"]
-        format_control.selected_text.return_value = (
-            "Tagged Image File Format (*.tif,*.tiff)"
-        )
+        format_control.selected_text.side_effect = [
+            "JPEG Image (*.jpg,*.jpeg)",
+            "Tagged Image File Format (*.tif,*.tiff)",
+        ]
         control_types = {
             "1001": "Edit",
             "1": "Button",
@@ -1295,6 +1363,8 @@ class TestDriverOptions(unittest.TestCase):
         ), patch(
             "ndpview_driver.wait_for_export_completion"
         ) as wait_export, patch(
+            "ndpview_driver.find_export_ok_position", return_value=(0.45, 0.4)
+        ), patch(
             "ndpview_driver.prepare_colour_profile",
             side_effect=lambda *_args: workflow_events.append(
                 "colour_profile"
@@ -1347,7 +1417,7 @@ class TestDriverOptions(unittest.TestCase):
             pywinauto.mouse.click.call_args_list,
             [
                 call(coords=(317, 394)),
-                call(coords=(724, 446)),
+                call(coords=(701, 394)),
             ],
         )
         self.assertEqual(
@@ -1390,16 +1460,33 @@ class TestDriverOptions(unittest.TestCase):
         ):
             with self.subTest(format=name):
                 combo.reset_mock()
-                combo.selected_text.return_value = label
+                combo.selected_text.side_effect = ["Other format (*.other)", label]
                 ndpview_driver.select_export_format(dialog, name)
                 combo.select.assert_called_once_with(index)
 
+        combo.selected_text.side_effect = None
         combo.selected_text.return_value = "JPEG Image (*.jpg,*.jpeg)"
         with self.assertRaisesRegex(OSError, "could not select export format"):
             ndpview_driver.select_export_format(dialog, "tiff")
         dialog.descendants.return_value = []
         with self.assertRaisesRegex(OSError, "could not find the export format"):
             ndpview_driver.select_export_format(dialog, "bmp")
+
+    def test_select_export_format_skips_already_selected_format(self) -> None:
+        dialog = MagicMock()
+        combo = MagicMock()
+        combo.element_info.automation_id = "FileTypeControlHost"
+        dialog.descendants.return_value = [combo]
+        combo.select.side_effect = ValueError("selected item not in list")
+        for name, label in (
+            ("jpeg", "JPEG Image (*.jpg,*.jpeg)"),
+            ("tiff", "Tagged Image File Format (*.tif,*.tiff)"),
+            ("bmp", "Windows Bitmap (*.bmp)"),
+        ):
+            with self.subTest(format=name):
+                combo.selected_text.return_value = label
+                ndpview_driver.select_export_format(dialog, name)
+        combo.select.assert_not_called()
 
     def test_save_dialog_is_found_by_language_independent_control_ids(self) -> None:
         def make_dialog(handle, present_ids):

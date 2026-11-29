@@ -118,7 +118,10 @@ or `.jpeg`, `.tif` or `.tiff`, or `.bmp`, respectively.
 
 `--export` opens the slide, invokes `Ctrl+E`, confirms the export options, and
 selects the format in the Windows Save dialog before saving to the specified
-path. Relative output paths use the current working
+path. It uses local Windows OCR to locate the OK button in the English
+custom-rendered Export Image dialog, whose size varies between slides. If the
+button cannot be identified, the driver reports an error instead of clicking
+an assumed position. Relative output paths use the current working
 directory. The target directory must already exist, and an existing target is
 not overwritten. The viewer stays open after export unless `--exit` is given.
 The Windows Save dialog is located by its filename, Save, and Cancel control

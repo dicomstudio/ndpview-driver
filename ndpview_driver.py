@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from statistics import median
+from difflib import SequenceMatcher
 from pathlib import Path
+from statistics import median
 from typing import Dict, List, Optional, Tuple, Union
 
 
@@ -20,6 +21,7 @@ WINDOW_CLOSE_TIMEOUT = 30.0
 SETTINGS_RENDER_DELAY = 0.5
 VIEWER_STARTUP_DELAY = 1.0
 EXPORT_DIALOG_DELAY = 1.0
+EXPORT_DIALOG_READ_ATTEMPTS = 3
 EXPORT_FOLDER_NAVIGATION_DELAY = 1.0
 EXPORT_COMPLETION_TIMEOUT = 1800.0
 EXPORT_STABLE_DURATION = 0.5
@@ -57,7 +59,6 @@ INFO_FIELDS = (
 LANGUAGE_TAB_POSITION = (0.153, 0.521)
 ENGLISH_LANGUAGE_POSITION = (0.395, 0.306)
 EXPORT_FOCUS_POSITION = (0.2, 0.4)
-EXPORT_OK_POSITION = (0.465, 0.456)
 CONTROLS_RESET_POSITION = (0.405, 0.386)
 CONTROLS_PANEL_REGION = (0.36, 0.03, 0.53, 0.44)
 COLOUR_PROFILE_LABEL_POSITION = (0.417, 0.323)
@@ -480,14 +481,14 @@ def extract_image_controls(
     }
 
 
-def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
+def recognize_image(image):
     try:
         from winsdk.windows.graphics.imaging import BitmapDecoder
         from winsdk.windows.media.ocr import OcrEngine
         from winsdk.windows.storage import StorageFile
     except ImportError as error:
         raise OSError(
-            "Windows OCR is required for --info; "
+            "Windows OCR is required for --info and --export; "
             "install project dependencies"
         ) from error
 
@@ -509,6 +510,7 @@ def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
             stream.close()
 
         ocr_lines = []
+        ocr_words = []
         for line in result.lines:
             words = sorted(
                 line.words, key=lambda word: word.bounding_rect.x
@@ -516,6 +518,15 @@ def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
             if not words:
                 continue
             rectangles = [word.bounding_rect for word in words]
+            for word, rectangle in zip(words, rectangles):
+                ocr_words.append(
+                    (
+                        rectangle.y + rectangle.height / 2,
+                        rectangle.x,
+                        rectangle.x + rectangle.width,
+                        word.text,
+                    )
+                )
             y = sum(
                 rectangle.y + rectangle.height / 2
                 for rectangle in rectangles
@@ -531,13 +542,80 @@ def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
                     [word.text for word in words],
                 )
             )
-        return ocr_lines
+        return ocr_lines, ocr_words
 
     try:
         image.save(str(image_path), format="PNG")
         return asyncio.run(recognize())
     finally:
         image_path.unlink()
+
+
+def recognize_info_image(image) -> List[Tuple[float, float, float, List[str]]]:
+    lines, _ = recognize_image(image)
+    return lines
+
+
+def find_export_ok_position(image) -> Tuple[float, float]:
+    from PIL import Image
+
+    width, height = image.size
+    left, top = round(width * 0.15), round(height * 0.08)
+    right, bottom = round(width * 0.85), round(height * 0.75)
+    panel = image.crop((left, top, right, bottom))
+    enlarged = panel.resize(
+        (panel.width * 2, panel.height * 2), Image.Resampling.LANCZOS
+    )
+    lines, words = recognize_image(enlarged)
+    titles = [
+        (y, x)
+        for y, x, _, text in lines
+        if normalize_info_label(" ".join(text)) == "exportimage"
+    ]
+    buttons = []
+    for y, x1, x2, text in words:
+        label = text.strip().casefold()
+        if label == "ok":
+            buttons.append((y, (x1 + x2) / 2, "ok"))
+        elif (
+            5 <= len(label) <= 7
+            and SequenceMatcher(None, label, "cancel").ratio() >= 0.8
+        ):
+            buttons.append((y, (x1 + x2) / 2, "cancel"))
+    matches = set()
+    for title_y, title_x in titles:
+        for ok_y, ok_x, label in buttons:
+            if (
+                label != "ok"
+                or not title_y < ok_y < title_y + enlarged.height * 0.7
+                or not title_x < ok_x < title_x + enlarged.width * 0.6
+            ):
+                continue
+            if any(
+                other_label == "cancel"
+                and ok_x < cancel_x < ok_x + enlarged.width * 0.3
+                and abs(cancel_y - ok_y) < enlarged.height * 0.025
+                for cancel_y, cancel_x, other_label in buttons
+            ):
+                matches.add((ok_x, ok_y))
+    if len(matches) != 1:
+        raise ValueError("could not uniquely locate the Export Image OK button")
+    ok_x, ok_y = matches.pop()
+    return ((left + ok_x / 2) / width, (top + ok_y / 2) / height)
+
+
+def click_export_ok(window, mouse, rectangle) -> None:
+    for attempt in range(EXPORT_DIALOG_READ_ATTEMPTS):
+        image = window.capture_as_image().convert("RGB")
+        try:
+            position = find_export_ok_position(image)
+        except ValueError as error:
+            if attempt == EXPORT_DIALOG_READ_ATTEMPTS - 1:
+                raise TimeoutError(str(error)) from error
+            time.sleep(INFO_RENDER_DELAY)
+            continue
+        click_window_position(mouse, rectangle, position)
+        return
 
 
 def extract_image_info(window) -> Dict[str, str]:
@@ -632,6 +710,9 @@ def select_export_format(dialog, export_format: str) -> None:
         raise OSError("could not find the export format control")
 
     index, extensions = EXPORT_FORMATS[export_format]
+    selected_text = format_control.selected_text() or ""
+    if any(f"*{extension}" in selected_text.lower() for extension in extensions):
+        return
     format_control.select(index)
     selected_text = format_control.selected_text() or ""
     if not any(f"*{extension}" in selected_text.lower() for extension in extensions):
@@ -764,7 +845,7 @@ def run_export(
     )
 
     time.sleep(EXPORT_DIALOG_DELAY)
-    click_window_position(mouse, rectangle, EXPORT_OK_POSITION)
+    click_export_ok(window, mouse, rectangle)
 
     save_desktop = Desktop(backend="uia")
     print(
