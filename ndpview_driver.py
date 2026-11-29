@@ -24,6 +24,11 @@ EXPORT_FOLDER_NAVIGATION_DELAY = 1.0
 EXPORT_COMPLETION_TIMEOUT = 1800.0
 EXPORT_STABLE_DURATION = 0.5
 EXPORT_POLL_INTERVAL = 0.1
+EXPORT_FORMATS = {
+    "jpeg": (0, (".jpg", ".jpeg")),
+    "tiff": (1, (".tif", ".tiff")),
+    "bmp": (2, (".bmp",)),
+}
 INFO_RENDER_DELAY = 0.5
 CONTROLS_READ_ATTEMPTS = 3
 INFO_FIELDS = (
@@ -619,6 +624,20 @@ def wait_for_export_save_dialog_closed(desktop, dialog_handle) -> None:
         time.sleep(min(0.1, remaining))
 
 
+def select_export_format(dialog, export_format: str) -> None:
+    format_control = find_dialog_control(
+        dialog, "FileTypeControlHost", "ComboBox"
+    )
+    if format_control is None:
+        raise OSError("could not find the export format control")
+
+    index, extensions = EXPORT_FORMATS[export_format]
+    format_control.select(index)
+    selected_text = format_control.selected_text() or ""
+    if not any(f"*{extension}" in selected_text.lower() for extension in extensions):
+        raise OSError(f"could not select export format: {export_format}")
+
+
 def wait_for_export_completion(output_path: Path) -> None:
     deadline = time.monotonic() + EXPORT_COMPLETION_TIMEOUT
     last_signature = None
@@ -712,6 +731,7 @@ def run_export(
     output_path: Path,
     exit_delay: Optional[float],
     colour_profile: Optional[bool] = None,
+    export_format: str = "jpeg",
 ) -> int:
     if os.name != "nt":
         raise OSError("--export is only supported on Windows")
@@ -760,6 +780,7 @@ def run_export(
     )
     time.sleep(EXPORT_FOLDER_NAVIGATION_DELAY)
     save_dialog, file_name = wait_for_export_save_dialog(save_desktop)
+    select_export_format(save_dialog, export_format)
     file_name.set_edit_text(output_path.name)
     file_name.set_focus()
     file_name.type_keys("{ENTER}")
@@ -1129,7 +1150,13 @@ def main() -> int:
         "--export",
         type=Path,
         metavar="PATH",
-        help="export the opened slide as a JPEG to PATH",
+        help="export the opened slide to PATH",
+    )
+    parser.add_argument(
+        "--format",
+        type=str.lower,
+        choices=tuple(EXPORT_FORMATS),
+        help="export format (jpeg, tiff, or bmp; default: jpeg; requires --export)",
     )
     parser.add_argument(
         "--dmp",
@@ -1184,6 +1211,8 @@ def main() -> int:
         parser.error("--dmp cannot be combined with --settings")
     if args.export is not None and args.file is None:
         parser.error("--export requires an NDPI file")
+    if args.format is not None and args.export is None:
+        parser.error("--format requires --export")
     if args.dmp is not None and args.file is None:
         parser.error("--dmp requires an NDPI file")
     if args.dmp is not None and args.export is not None:
@@ -1198,8 +1227,13 @@ def main() -> int:
     export_path = None
     if args.export is not None:
         export_path = args.export.expanduser().resolve()
-        if export_path.suffix.lower() not in (".jpg", ".jpeg"):
-            parser.error("--export path must have a .jpg or .jpeg extension")
+        export_format = args.format or "jpeg"
+        extensions = EXPORT_FORMATS[export_format][1]
+        if export_path.suffix.lower() not in extensions:
+            parser.error(
+                f"--export path for {export_format} must have one of: "
+                + ", ".join(extensions)
+            )
         if not export_path.parent.is_dir():
             parser.error(
                 f"--export directory does not exist: {export_path.parent}"
@@ -1259,7 +1293,8 @@ def main() -> int:
                     else 0.0
                 )
             return run_export(
-                command, export_path, exit_delay, args.colour_profile
+                command, export_path, exit_delay, args.colour_profile,
+                export_format,
             )
         if args.exit:
             delay = args.exit_delay if args.exit_delay is not None else 5.0
