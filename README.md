@@ -61,6 +61,12 @@ printing the JSON and closing the viewer. The JSON keys and values are strings.
 Use `--exit-delay SECONDS` to wait before closing; the default delay for
 `--info` is zero.
 
+For slides with incomplete metadata, add `--allow-partial-info`. The JSON
+omits fields OCR did not recognize and a warning lists them on stderr; those
+fields may be absent or OCR may have failed. Filename, Image size, and
+Compression must still be recognized. Without the flag, all fields are
+required as before. The flag also works with `--info --controls`.
+
 Read the Image Controls panel as a JSON object:
 
 ```powershell
@@ -121,7 +127,9 @@ selects the format in the Windows Save dialog before saving to the specified
 path. It uses local Windows OCR to locate the OK button in the English
 custom-rendered Export Image dialog, whose size varies between slides. If the
 button cannot be identified, the driver reports an error instead of clicking
-an assumed position. Relative output paths use the current working
+an assumed position. If the wider OCR crop finds no match, a tighter central
+crop is tried; both still require the dialog title and paired button labels.
+Relative output paths use the current working
 directory. The target directory must already exist, and an existing target is
 not overwritten. The viewer stays open after export unless `--exit` is given.
 The Windows Save dialog is located by its filename, Save, and Cancel control

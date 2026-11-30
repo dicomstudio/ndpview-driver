@@ -7,7 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from ctypes import wintypes
 from io import StringIO
 from pathlib import Path
@@ -571,6 +571,42 @@ class TestDriverOptions(unittest.TestCase):
                 "Total time": "1 m 41 s",
             },
         )
+
+    def test_partial_info_requires_core_fields_and_warns_about_others(self) -> None:
+        from PIL import Image
+
+        window = MagicMock()
+        window.capture_as_image.return_value = Image.new("RGB", (100, 100))
+        info = {"Filename": "slide.ndpi", "Image size": "64 Pixels x 64 Pixels",
+                "Compression": "JPEG"}
+        with patch("ndpview_driver.recognize_info_image", return_value=[]), patch(
+            "ndpview_driver.parse_info_ocr_lines", return_value=info
+        ):
+            with self.assertRaisesRegex(TimeoutError, "Reference"):
+                ndpview_driver.extract_image_info(window)
+            warning = StringIO()
+            with redirect_stderr(warning):
+                result = ndpview_driver.extract_image_info(window, allow_partial=True)
+            self.assertEqual(result, info)
+            self.assertIn("may be absent or OCR may have failed", warning.getvalue())
+            self.assertEqual(
+                ndpview_driver.normalize_info_values(result, str(self.slide)),
+                {"Filename": str(self.slide), "Image size": "64 pixels x 64 pixels",
+                 "Compression": "JPEG"},
+            )
+        with patch("ndpview_driver.recognize_info_image", return_value=[]), patch(
+            "ndpview_driver.parse_info_ocr_lines", return_value={}
+        ):
+            with self.assertRaisesRegex(TimeoutError, "Image size"):
+                ndpview_driver.extract_image_info(window, allow_partial=True)
+
+    def test_partial_info_option_routes_to_combined_workflow(self) -> None:
+        with patch.object(
+            sys, "argv",
+            ["ndpview-driver", "--info", "--controls", "--allow-partial-info", str(self.slide)],
+        ), patch("ndpview_driver.run_info_controls", return_value=0) as combined:
+            self.assertEqual(ndpview_driver.main(), 0)
+        self.assertTrue(combined.call_args.kwargs["allow_partial"])
 
     def test_info_workflow_emits_json_then_closes_viewer(self) -> None:
         process = MagicMock()
@@ -1266,6 +1302,19 @@ class TestDriverOptions(unittest.TestCase):
             with self.assertRaisesRegex(TimeoutError, "not found"):
                 ndpview_driver.click_export_ok(window, mouse, rectangle)
         click.assert_not_called()
+
+    def test_export_ok_uses_tighter_ocr_crop_when_primary_finds_no_button(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGB", (1000, 1000))
+        title = (80, 100, 300, ["Export", "Image"])
+        ok = (380, 385, 415, "OK")
+        cancel = (380, 545, 615, "Cancel")
+        with patch(
+            "ndpview_driver.recognize_image",
+            side_effect=[([], []), ([title], [ok, cancel])],
+        ):
+            self.assertEqual(ndpview_driver.find_export_ok_position(image), (0.5, 0.35))
 
     def test_export_ok_rejects_missing_or_ambiguous_labels(self) -> None:
         from PIL import Image

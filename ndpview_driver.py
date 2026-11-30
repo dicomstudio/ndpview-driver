@@ -344,43 +344,44 @@ def parse_info_ocr_lines(
 def normalize_info_values(info: Dict[str, str], filename: str) -> Dict[str, str]:
     normalized = dict(info)
     normalized["Filename"] = filename
-    normalized["Reference"] = re.sub(
-        r"^subject(?=\s+ID#)",
-        "Subject",
-        normalized["Reference"],
-        flags=re.IGNORECASE,
-    )
-    normalized["Image size"] = re.sub(
-        r"\bPixels\b", "pixels", normalized["Image size"]
-    )
-    normalized["Scanner model"] = re.sub(
-        r"Nanozoomer", "NanoZoomer", normalized["Scanner model"],
-        flags=re.IGNORECASE,
-    )
+    if "Reference" in normalized:
+        normalized["Reference"] = re.sub(
+            r"^subject(?=\s+ID#)", "Subject", normalized["Reference"], flags=re.IGNORECASE
+        )
+    if "Image size" in normalized:
+        normalized["Image size"] = re.sub(
+            r"\bPixels\b", "pixels", normalized["Image size"]
+        )
+    if "Scanner model" in normalized:
+        normalized["Scanner model"] = re.sub(
+            r"Nanozoomer", "NanoZoomer", normalized["Scanner model"], flags=re.IGNORECASE
+        )
 
     lens = re.fullmatch(
-        r"(\d+(?:\.\d+)?)\s*[xX]", normalized["Source lens"]
+        r"(\d+(?:\.\d+)?)\s*[xX]", normalized.get("Source lens", "")
     )
     if lens:
         normalized["Source lens"] = f"{lens.group(1)}x"
 
     profile = re.fullmatch(
         r"(C\d+)\s+M[lI1]\s+(\d{2})\s+(.+)",
-        normalized["Colour profile"],
+        normalized.get("Colour profile", ""),
     )
     if profile:
         normalized["Colour profile"] = (
             f"{profile.group(1)}_MI_{profile.group(2)} {profile.group(3)}"
         )
 
-    normalized["Creation date"] = re.sub(
-        r"\s*:\s*", ":", normalized["Creation date"]
-    )
+    if "Creation date" in normalized:
+        normalized["Creation date"] = re.sub(
+            r"\s*:\s*", ":", normalized["Creation date"]
+        )
     for field in ("Focusing time", "Scanning time", "Writing time", "Total time"):
-        value = normalized[field]
-        value = re.sub(r"^[lI]\s*m\b", "1 m", value)
-        value = re.sub(r"^[oO]\s*s\b", "0 s", value)
-        normalized[field] = value
+        if field in normalized:
+            value = normalized[field]
+            value = re.sub(r"^[lI]\s*m\b", "1 m", value)
+            value = re.sub(r"^[oO]\s*s\b", "0 s", value)
+            normalized[field] = value
 
     return normalized
 
@@ -560,48 +561,54 @@ def find_export_ok_position(image) -> Tuple[float, float]:
     from PIL import Image
 
     width, height = image.size
-    left, top = round(width * 0.15), round(height * 0.08)
-    right, bottom = round(width * 0.85), round(height * 0.75)
-    panel = image.crop((left, top, right, bottom))
-    enlarged = panel.resize(
-        (panel.width * 2, panel.height * 2), Image.Resampling.LANCZOS
-    )
-    lines, words = recognize_image(enlarged)
-    titles = [
-        (y, x)
-        for y, x, _, text in lines
-        if normalize_info_label(" ".join(text)) == "exportimage"
-    ]
-    buttons = []
-    for y, x1, x2, text in words:
-        label = text.strip().casefold()
-        if label == "ok":
-            buttons.append((y, (x1 + x2) / 2, "ok"))
-        elif (
-            5 <= len(label) <= 7
-            and SequenceMatcher(None, label, "cancel").ratio() >= 0.8
-        ):
-            buttons.append((y, (x1 + x2) / 2, "cancel"))
-    matches = set()
-    for title_y, title_x in titles:
-        for ok_y, ok_x, label in buttons:
-            if (
-                label != "ok"
-                or not title_y < ok_y < title_y + enlarged.height * 0.7
-                or not title_x < ok_x < title_x + enlarged.width * 0.6
+    for left_fraction, top_fraction, right_fraction, bottom_fraction in (
+        (0.15, 0.08, 0.85, 0.75),
+        (0.30, 0.16, 0.70, 0.50),
+    ):
+        left, top = round(width * left_fraction), round(height * top_fraction)
+        right, bottom = round(width * right_fraction), round(height * bottom_fraction)
+        panel = image.crop((left, top, right, bottom))
+        enlarged = panel.resize(
+            (panel.width * 2, panel.height * 2), Image.Resampling.LANCZOS
+        )
+        lines, words = recognize_image(enlarged)
+        titles = [
+            (y, x)
+            for y, x, _, text in lines
+            if normalize_info_label(" ".join(text)) == "exportimage"
+        ]
+        buttons = []
+        for y, x1, x2, text in words:
+            label = text.strip().casefold()
+            if label == "ok":
+                buttons.append((y, (x1 + x2) / 2, "ok"))
+            elif (
+                5 <= len(label) <= 7
+                and SequenceMatcher(None, label, "cancel").ratio() >= 0.8
             ):
-                continue
-            if any(
-                other_label == "cancel"
-                and ok_x < cancel_x < ok_x + enlarged.width * 0.3
-                and abs(cancel_y - ok_y) < enlarged.height * 0.025
-                for cancel_y, cancel_x, other_label in buttons
-            ):
-                matches.add((ok_x, ok_y))
-    if len(matches) != 1:
-        raise ValueError("could not uniquely locate the Export Image OK button")
-    ok_x, ok_y = matches.pop()
-    return ((left + ok_x / 2) / width, (top + ok_y / 2) / height)
+                buttons.append((y, (x1 + x2) / 2, "cancel"))
+        matches = set()
+        for title_y, title_x in titles:
+            for ok_y, ok_x, label in buttons:
+                if (
+                    label != "ok"
+                    or not title_y < ok_y < title_y + enlarged.height * 0.7
+                    or not title_x < ok_x < title_x + enlarged.width * 0.6
+                ):
+                    continue
+                if any(
+                    other_label == "cancel"
+                    and ok_x < cancel_x < ok_x + enlarged.width * 0.3
+                    and abs(cancel_y - ok_y) < enlarged.height * 0.025
+                    for cancel_y, cancel_x, other_label in buttons
+                ):
+                    matches.add((ok_x, ok_y))
+        if len(matches) > 1:
+            break
+        if matches:
+            ok_x, ok_y = matches.pop()
+            return ((left + ok_x / 2) / width, (top + ok_y / 2) / height)
+    raise ValueError("could not uniquely locate the Export Image OK button")
 
 
 def click_export_ok(window, mouse, rectangle) -> None:
@@ -618,7 +625,7 @@ def click_export_ok(window, mouse, rectangle) -> None:
         return
 
 
-def extract_image_info(window) -> Dict[str, str]:
+def extract_image_info(window, allow_partial: bool = False) -> Dict[str, str]:
     from PIL import Image
 
     screenshot = window.capture_as_image().convert("RGB")
@@ -647,12 +654,21 @@ def extract_image_info(window) -> Dict[str, str]:
                 info[field] = value
 
     missing_fields = [field for field in INFO_FIELDS if not info.get(field)]
-    if missing_fields:
+    required = ("Filename", "Image size", "Compression")
+    if missing_fields and (
+        not allow_partial or any(not info.get(field) for field in required)
+    ):
         raise TimeoutError(
             "could not extract Image Info fields: "
             + ", ".join(missing_fields)
         )
-    return {field: info[field] for field in INFO_FIELDS}
+    if missing_fields:
+        print(
+            "Warning: Image Info fields not recognized (they may be absent or OCR may have failed): "
+            + ", ".join(missing_fields),
+            file=sys.stderr,
+        )
+    return {field: info[field] for field in INFO_FIELDS if field in info}
 
 
 def find_dialog_control(dialog, automation_id, control_type):
@@ -982,9 +998,10 @@ def start_viewer(command: List[str], desktop):
     return process, window, viewer_process_id
 
 
-def read_image_info(window, image_path: str) -> Dict[str, str]:
+def read_image_info(window, image_path: str, allow_partial: bool = False) -> Dict[str, str]:
     return normalize_info_values(
-        extract_image_info(window), image_path
+        extract_image_info(window, allow_partial=True) if allow_partial else extract_image_info(window),
+        image_path,
     )
 
 
@@ -1087,7 +1104,7 @@ def finish_viewer(process, exit_delay, viewer_process_id) -> int:
     return 0 if return_code is None else return_code
 
 
-def run_info(command: List[str], exit_delay: Optional[float]) -> int:
+def run_info(command: List[str], exit_delay: Optional[float], allow_partial: bool = False) -> int:
     if os.name != "nt":
         raise OSError("--info is only supported on Windows")
 
@@ -1103,7 +1120,8 @@ def run_info(command: List[str], exit_delay: Optional[float]) -> int:
     )
     window.type_keys("{F}", vk_packet=False)
     time.sleep(INFO_RENDER_DELAY)
-    info = read_image_info(window, command[-1])
+    info = (read_image_info(window, command[-1], allow_partial=True)
+            if allow_partial else read_image_info(window, command[-1]))
     window.set_focus()
     window.type_keys("{F}", vk_packet=False)
     time.sleep(INFO_RENDER_DELAY)
@@ -1138,7 +1156,9 @@ def run_controls(command: List[str], exit_delay: Optional[float]) -> int:
     return finish_viewer(process, exit_delay, viewer_process_id)
 
 
-def run_info_controls(command: List[str], exit_delay: Optional[float]) -> int:
+def run_info_controls(
+    command: List[str], exit_delay: Optional[float], allow_partial: bool = False
+) -> int:
     if os.name != "nt":
         raise OSError("--info and --controls are only supported on Windows")
 
@@ -1157,7 +1177,8 @@ def run_info_controls(command: List[str], exit_delay: Optional[float]) -> int:
 
     window.type_keys("{F}", vk_packet=False)
     time.sleep(INFO_RENDER_DELAY)
-    info = read_image_info(window, command[-1])
+    info = (read_image_info(window, command[-1], allow_partial=True)
+            if allow_partial else read_image_info(window, command[-1]))
 
     window.set_focus()
     window.type_keys("{F}", vk_packet=False)
@@ -1220,6 +1241,11 @@ def main() -> int:
         help="print the opened slide's Image Info table as JSON, then close",
     )
     parser.add_argument(
+        "--allow-partial-info",
+        action="store_true",
+        help="allow unrecognized Image Info fields (requires --info)",
+    )
+    parser.add_argument(
         "--controls",
         action="store_true",
         help=(
@@ -1278,6 +1304,8 @@ def main() -> int:
         parser.error("--info cannot be combined with --dmp")
     if args.info and args.file is None:
         parser.error("--info requires an NDPI file")
+    if args.allow_partial_info and not args.info:
+        parser.error("--allow-partial-info requires --info")
     if args.controls and args.settings is not None:
         parser.error("--controls cannot be combined with --settings")
     if args.controls and args.export is not None:
@@ -1343,11 +1371,15 @@ def main() -> int:
             exit_delay = (
                 args.exit_delay if args.exit_delay is not None else 0.0
             )
+            if args.allow_partial_info:
+                return run_info_controls(command, exit_delay, allow_partial=True)
             return run_info_controls(command, exit_delay)
         if args.info:
             exit_delay = (
                 args.exit_delay if args.exit_delay is not None else 0.0
             )
+            if args.allow_partial_info:
+                return run_info(command, exit_delay, allow_partial=True)
             return run_info(command, exit_delay)
         if args.controls:
             exit_delay = (
