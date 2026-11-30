@@ -10,6 +10,11 @@ From the project directory, install the project with Poetry:
 poetry install
 ```
 
+On Windows, the required `winsdk` dependency provides access to Windows OCR.
+The driver uses OCR to read the Image Info panel for `--info` and locate the OK
+button in the custom-rendered export dialog for `--export`. The `--dmp` mode
+does not use OCR or `winsdk`.
+
 ## Run
 
 Start the GUI without opening a slide:
